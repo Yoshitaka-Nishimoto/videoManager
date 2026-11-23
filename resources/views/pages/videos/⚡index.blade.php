@@ -171,6 +171,10 @@ new #[Title('情報源一覧')] class extends Component
 ?>
 
 <div class="space-y-8">
+    @if (session('status'))
+        <p class="rounded-sm bg-green-50 px-4 py-2 text-sm text-green-800 dark:bg-green-950 dark:text-green-200">{{ session('status') }}</p>
+    @endif
+
     <section>
         <h1 class="mb-4 text-xl font-semibold">情報源一覧</h1>
 

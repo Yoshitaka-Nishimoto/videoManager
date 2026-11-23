@@ -18,6 +18,7 @@ use Throwable;
  *
  * 概念は、質問文と本人の個人のデータに意味の近いものを pgvector で選ぶ（概念が増えても、関係するものが届くように）。
  * 埋め込みを使わない設定のとき・作れなかったときは、新しい順に渡す。
+ * 選んだ概念を入口に、確認済みの関係をたどって、周りの知識と「接続元 —関係→ 接続先」の関係も渡す（KnowledgeNeighborhood）。
  */
 class KnowledgeChatContext
 {
@@ -41,7 +42,10 @@ class KnowledgeChatContext
     /** 個人のファイル 1 件ごとに渡すデータ（表）の上限（文字数）。 */
     public const MAX_DATA_LENGTH = 6000;
 
-    public function __construct(private readonly KnowledgeEmbedder $embedder) {}
+    public function __construct(
+        private readonly KnowledgeEmbedder $embedder,
+        private readonly KnowledgeNeighborhood $neighborhood,
+    ) {}
 
     /**
      * @param  ?string  $genre  ジャンル（VideoProduction::GENRES のキー）。指定すると、概念と個人のファイルをそのジャンルに絞る
@@ -65,10 +69,25 @@ class KnowledgeChatContext
 
         $filesText = $files->map(fn (array $file) => $this->describeFile(...$file))->implode("\n\n");
 
+        // 根拠の概念を入口に、確認済みの関係を 1〜2 段たどる（Graph RAG）。
+        $neighborhood = $this->neighborhood->around($user, $concepts, $status);
+
+        $neighborsText = $neighborhood['nodes']
+            ->map(fn (KnowledgeNode $node) => "{$node->id}：[".KnowledgeNode::typeLabelFor($node->node_type)."] {$node->title}".($node->description ? ' — '.Str::limit($node->description, 120) : ''))
+            ->implode("\n");
+
+        $edgesText = KnowledgeNeighborhood::describeEdges($neighborhood['edges'], $neighborhood['known']);
+
         return [
             'text' => implode("\n", [
                 '## 根拠の概念（状態：'.($status === KnowledgeChat::STATUS_ANY ? 'すべて（確認済み・候補・廃止）' : KnowledgeNode::statusLabelFor($status)).'。id：名称 — 説明。質問と個人のデータに関係の深い順）',
                 $conceptsText !== '' ? $conceptsText : '（なし）',
+                '',
+                '## 関係でたどった知識（根拠の概念から確認済みの関係を'.KnowledgeNeighborhood::DEPTH.'段までたどって見つけたもの。id：[種類] 名称 — 説明）',
+                $neighborsText !== '' ? $neighborsText : '（なし）',
+                '',
+                '## 知識どうしの関係（確認済み。接続元 —関係→ 接続先）',
+                $edgesText !== '' ? $edgesText : '（なし）',
                 '',
                 '## 本人の個人のデータ',
                 $filesText !== '' ? $filesText : '（なし）',

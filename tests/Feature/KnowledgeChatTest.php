@@ -4,7 +4,9 @@ namespace Tests\Feature;
 
 use App\Ai\Agents\KnowledgeAssistant;
 use App\Models\AiUsageLog;
+use App\Models\KnowledgeEdge;
 use App\Models\KnowledgeNode;
+use App\Models\KnowledgeRelationType;
 use App\Models\User;
 use App\Models\Video;
 use App\Models\VideoAnalysis;
@@ -271,6 +273,66 @@ class KnowledgeChatTest extends TestCase
             && str_contains((string) $prompt->agent->instructions(), '確認済みの概念A'));
     }
 
+    public function test_knowledge_connected_by_confirmed_relations_is_passed_with_the_relations(): void
+    {
+        config(['services.knowledge_embeddings.enabled' => true]);
+        Queue::fake();
+        // 「入力画像」を含む文は軸 0、それ以外は軸 2 を向く偽の埋め込み。入口になるのは「入力画像の品質確認」だけ。
+        Embeddings::fake(fn (EmbeddingsPrompt $prompt) => array_map(fn (string $text) => $this->vector(str_contains($text, '入力画像') ? 0 : 2), $prompt->inputs));
+
+        $inspiredBy = KnowledgeRelationType::factory()->create(['key' => 'inspired_by', 'label' => '着想元とする']);
+        $implements = KnowledgeRelationType::factory()->create(['key' => 'implements', 'label' => '実装する']);
+        $related = KnowledgeRelationType::factory()->create(['key' => 'related_to', 'label' => '関連する']);
+
+        $entry = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '入力画像の品質確認']);
+        // 1 段目：設計判断 —着想元とする→ 入口の概念
+        $decision = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_DECISION, 'title' => '生成の前に入力画像を確認する', 'description' => 'Runway の失敗を減らす。']);
+        $this->edge($decision, $inspiredBy, $entry);
+        // 2 段目：実装 —実装する→ 設計判断
+        $implementation = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_IMPLEMENTATION, 'title' => '入力画像の検査']);
+        $this->edge($implementation, $implements, $decision);
+        // 2 段目：入口の概念から関係でたどった概念（おすすめにできる）
+        $neighbor = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '解像度の下限']);
+        $this->edge($decision, $related, $neighbor);
+        // 3 段目は渡さない。
+        $tooFar = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '3段先の概念']);
+        $this->edge($implementation, $related, $tooFar);
+        // 候補の関係、廃止のノード、他の利用者の個人のノードは渡さない。
+        $this->edge($entry, $related, KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '候補の関係の先']), KnowledgeNode::STATUS_CANDIDATE);
+        $this->edge($entry, $related, KnowledgeNode::factory()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '廃止したノード', 'status' => KnowledgeNode::STATUS_DEPRECATED]));
+        $this->edge($entry, $related, KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '他人の個人の概念', 'owner_id' => $this->other->id]));
+        app(KnowledgeEmbedder::class)->embed(KnowledgeNode::withoutGlobalScopes()->get());
+
+        // 関係でたどった概念は、根拠の概念（意味の近さで選ぶ入口）には入っていない。
+        $entries = app(KnowledgeChatContext::class)->concepts($this->owner, null, ['入力画像の品質確認はどこで使われていますか'])->pluck('title')->all();
+        $this->assertSame(['入力画像の品質確認'], $entries);
+
+        KnowledgeAssistant::fake([[
+            'answer' => '入力画像の品質確認は、設計判断を通じて実装されています。',
+            'concepts' => [['id' => $neighbor->id, 'reason' => '関係でたどった概念']],
+        ]]);
+        $this->actingAs($this->owner);
+        Livewire::test('knowledge.chat')
+            ->set('question', '入力画像の品質確認はどこで使われていますか')
+            ->call('ask')
+            ->assertHasNoErrors()
+            ->assertSee('解像度の下限')
+            ->assertSee('関係でたどった概念');
+
+        KnowledgeAssistant::assertPrompted(function (AgentPrompt $prompt) use ($entry, $decision, $implementation, $neighbor) {
+            $instructions = (string) $prompt->agent->instructions();
+
+            return str_contains($instructions, "{$decision->id}：[設計判断] 生成の前に入力画像を確認する — Runway の失敗を減らす。")
+                && str_contains($instructions, "- 生成の前に入力画像を確認する（設計判断、id {$decision->id}） —着想元とする→ 入力画像の品質確認（概念、id {$entry->id}）")
+                && str_contains($instructions, "- 入力画像の検査（実装、id {$implementation->id}） —実装する→ 生成の前に入力画像を確認する（設計判断、id {$decision->id}）")
+                && str_contains($instructions, "—関連する→ 解像度の下限（概念、id {$neighbor->id}）")
+                && ! str_contains($instructions, '3段先の概念')
+                && ! str_contains($instructions, '候補の関係の先')
+                && ! str_contains($instructions, '廃止したノード')
+                && ! str_contains($instructions, '他人の個人の概念');
+        });
+    }
+
     public function test_a_conversation_of_another_user_is_not_continued(): void
     {
         KnowledgeAssistant::fake([
@@ -288,6 +350,16 @@ class KnowledgeChatTest extends TestCase
         $newId = $chat->ask($this->other, $conversationId, '別の質問');
         $this->assertNotSame($conversationId, $newId);
         $this->assertSame(2, ConversationMessage::where('conversation_id', $conversationId)->count());
+    }
+
+    private function edge(KnowledgeNode $source, KnowledgeRelationType $type, KnowledgeNode $target, string $status = KnowledgeNode::STATUS_CONFIRMED): KnowledgeEdge
+    {
+        return KnowledgeEdge::factory()->create([
+            'source_node_id' => $source->id,
+            'target_node_id' => $target->id,
+            'relation_type_id' => $type->id,
+            'status' => $status,
+        ]);
     }
 
     /**

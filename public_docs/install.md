@@ -111,3 +111,6 @@ bin/studio bundle   # 制作した動画の確認：読み取り専用の Studio
 
 7.　動画設計に必要なもの
 　postgresql+pgvector によるデータ構造と、agentは、composer/aiにより導入する。
+
+8.　yt-dlp：YouTube の動画から音声（WAV）を取り出す
+手順と設定は public_docs/video_audio.md の「yt-dlp の導入」。ffmpeg はコンテナに入っているので、yt-dlp だけを storage/app/tools/yt-dlp に置く（Git には入れない）。

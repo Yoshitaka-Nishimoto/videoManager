@@ -181,6 +181,78 @@ class WebPageSourceTest extends TestCase
         ], $video->refresh()->pasted_images);
     }
 
+    public function test_rich_text_is_pasted_with_its_links_and_images(): void
+    {
+        Http::fake();
+        $video = Video::factory()->webPage('https://member.example.com/app/portfolio.do')->create();
+        $html = <<<'HTML'
+            <h2 style="color:red">お気に入り銘柄情報</h2>
+            <p>登録した銘柄の<a href="/app/info.do?a=1&amp;b=2">一覧 [詳細]</a>と、<a href="javascript:alert(1)">危ないリンク</a>を確認できます。</p>
+            <ul><li>投資信託</li><li><a href="#top">ページ内</a></li></ul>
+            <a href="https://member.example.com/fund"><img src="/img/chart (1).png" alt="値動き"></a>
+            <img src="data:image/png;base64,AAAA" alt="埋め込み画像">
+            <script>alert('x')</script>
+            HTML."<pre>  コード\n    字下げ</pre>";
+
+        Livewire::test('pages::videos.show', ['video' => $video])
+            ->set('pastedHtml', $html)
+            ->call('savePastedText')
+            ->assertHasNoErrors()
+            ->assertSet('pastedHtml', '')
+            ->assertDispatched('pasted-text-saved')
+            ->assertSee('<a href="https://member.example.com/app/info.do?a=1&amp;b=2" target="_blank" rel="noopener noreferrer" class="text-blue-700 hover:underline dark:text-blue-400">一覧 ［詳細］</a>', escape: false)
+            ->assertSee('<img src="https://member.example.com/img/chart%20%281%29.png" alt="値動き"', escape: false)
+            ->assertDontSee('javascript:', escape: false)
+            ->assertDontSee('<script>alert', escape: false);
+
+        $this->assertSame(implode("\n", [
+            '## お気に入り銘柄情報',
+            '',
+            '登録した銘柄の[一覧 ［詳細］](https://member.example.com/app/info.do?a=1&b=2)と、危ないリンクを確認できます。',
+            '- 投資信託',
+            '- ページ内',
+            '',
+            '![値動き](https://member.example.com/img/chart%20%281%29.png)',
+            '［画像：埋め込み画像］',
+            '',
+            '```',
+            '  コード',
+            '    字下げ',
+            '```',
+        ]), $video->refresh()->pasted_text);
+    }
+
+    public function test_images_inside_lists_and_tables_of_pasted_rich_text_are_shown(): void
+    {
+        Http::fake();
+        $video = Video::factory()->webPage('https://www.example.com/web/fund/comparison/')->create();
+
+        Livewire::test('pages::videos.show', ['video' => $video])
+            ->set('pastedHtml', '<p>銘柄比較の画面です。基準価額とトータルリターンを期間ごとに比べられます。</p>'
+                .'<ul><li><img src="images/price.png" alt="基準価額"></li></ul>'
+                .'<table><tr><td>注文</td><td><a href="/order"><img src="/web/btn-order-01.gif" alt="注文"></a></td></tr></table>')
+            ->call('savePastedText')
+            ->assertHasNoErrors()
+            ->assertSee('<img src="https://www.example.com/web/fund/comparison/images/price.png" alt="基準価額"', escape: false)
+            ->assertSee('<img src="https://www.example.com/web/btn-order-01.gif" alt="注文"', escape: false)
+            ->assertDontSee('![基準価額]', escape: false);
+
+        $this->assertStringContainsString('- ![基準価額](https://www.example.com/web/fund/comparison/images/price.png)', $video->refresh()->pasted_text);
+    }
+
+    public function test_urls_in_plain_pasted_text_are_shown_as_links(): void
+    {
+        Http::fake();
+        $video = Video::factory()->webPage('https://member.example.com/app/portfolio.do')->create();
+
+        Livewire::test('pages::videos.show', ['video' => $video])
+            ->set('pastedText', "お気に入り銘柄情報\nhttps://member.example.com/app/info.do;id=AB?x=1&y=2\n\nポートフォリオの一覧を確認する画面です。<b>太字</b>")
+            ->call('savePastedText')
+            ->assertHasNoErrors()
+            ->assertSee('<a href="https://member.example.com/app/info.do;id=AB?x=1&amp;y=2" target="_blank"', escape: false)
+            ->assertSee('&lt;b&gt;太字&lt;/b&gt;', escape: false);
+    }
+
     public function test_pasted_text_is_saved_without_images_when_the_page_cannot_be_opened(): void
     {
         Http::fake(['chatgpt.com/*' => Http::response('', 403)]);

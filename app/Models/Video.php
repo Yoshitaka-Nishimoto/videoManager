@@ -33,6 +33,10 @@ use Illuminate\Support\Str;
     'cover_path',
     'cover_content',
     'cover_created_at',
+    'audio_status',
+    'audio_path',
+    'audio_error',
+    'audio_extracted_at',
     'view_count',
     'like_count',
     'comment_count',
@@ -76,7 +80,67 @@ class Video extends Model
             'pasted_images' => 'array',
             'cover_content' => 'array',
             'cover_created_at' => 'datetime',
+            'audio_extracted_at' => 'datetime',
         ];
+    }
+
+    /** 音声の取り出しの状態（audio_status）。 */
+    public const AUDIO_QUEUED = 'queued';
+
+    public const AUDIO_RUNNING = 'running';
+
+    public const AUDIO_COMPLETED = 'completed';
+
+    public const AUDIO_FAILED = 'failed';
+
+    /**
+     * 音声を取り出せる情報源か（YouTube の動画だけ）。
+     */
+    public function canExtractAudio(): bool
+    {
+        return $this->youtube_id !== null;
+    }
+
+    /**
+     * 完全に破棄できる情報源か（YouTube の動画と Web ページ。個人のファイルは対象外）。
+     */
+    public function canPurge(): bool
+    {
+        return $this->youtube_id !== null || $this->isWebPage();
+    }
+
+    public function hasAudio(): bool
+    {
+        return $this->audio_path !== null;
+    }
+
+    public function isExtractingAudio(): bool
+    {
+        return in_array($this->audio_status, [self::AUDIO_QUEUED, self::AUDIO_RUNNING], true);
+    }
+
+    /**
+     * 音声のファイル名（保存先とダウンロードで同じ名前）。
+     */
+    public function audioFileName(): string
+    {
+        return "voiceid_{$this->id}.wav";
+    }
+
+    /**
+     * 音声の URL。取り出し直すと URL が変わるよう、取り出した日時を付ける。
+     */
+    public function audioUrl(bool $download = false): ?string
+    {
+        if (! $this->hasAudio()) {
+            return null;
+        }
+
+        return route('videos.audio', array_filter([
+            'video' => $this,
+            'v' => $this->audio_extracted_at?->timestamp,
+            'download' => $download ? 1 : null,
+        ]));
     }
 
     /**

@@ -335,7 +335,10 @@ class WebPageClient
         );
     }
 
-    private function absoluteUrl(string $url, string $base): string
+    /**
+     * 相対 URL を、元のページの URL から絶対 URL にする（貼り付けた HTML のリンク・画像にも使う。PastedHtmlConverter）。
+     */
+    public function absoluteUrl(string $url, string $base): string
     {
         if (preg_match('#^https?://#i', $url)) {
             return $url;

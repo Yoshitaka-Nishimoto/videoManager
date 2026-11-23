@@ -44,6 +44,7 @@ class VideoProduction extends Model
         'healthy_longevity' => '健康寿命',
         'investment' => '投資',
         'pinpon' => '卓球',
+        'application' => 'Laravel',
         'other' => 'その他',
     ];
 

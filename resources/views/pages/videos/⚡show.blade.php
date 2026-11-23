@@ -2,7 +2,9 @@
 
 use App\Actions\Videos\AnalysisAlreadyRunningException;
 use App\Actions\Videos\CreateVideoCover;
+use App\Actions\Videos\PurgeVideo;
 use App\Actions\Videos\RefreshVideoStatistics;
+use App\Actions\Videos\RequestAudioExtraction;
 use App\Actions\Videos\RequestVideoAnalysis;
 use App\Actions\Videos\SavePastedText;
 use App\Models\KnowledgeEdge;
@@ -10,6 +12,7 @@ use App\Models\KnowledgeNode;
 use App\Models\Video;
 use App\Models\VideoAnalysis;
 use App\Models\VideoProduction;
+use App\Services\Web\PastedHtmlConverter;
 use App\Services\YouTube\YouTubeException;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Validation\Rule;
@@ -31,6 +34,15 @@ new #[Title('情報源の詳細')] class extends Component
      * 保存済みの本文は $video->pasted_text で表示する。
      */
     public string $pastedText = '';
+
+    /**
+     * リッチテキストの入力欄に貼った本文の HTML。保存のときに文章（リンク・画像の URL 付き）にして $pastedText にする
+     * （PastedHtmlConverter）。入力欄はブラウザ側で書き換えるので、保存のときだけ送る。
+     */
+    public string $pastedHtml = '';
+
+    /** 送れる HTML の最大文字数（Livewire の送信の上限 1MB に収める）。 */
+    public const PASTED_HTML_MAX = 900_000;
 
     /** 貼り付けられる本文の最大文字数。AI に渡すのは先頭の WebPageClient::MAX_TEXT_LENGTH 文字まで。 */
     public const PASTED_TEXT_MAX = 300_000;
@@ -75,8 +87,14 @@ new #[Title('情報源の詳細')] class extends Component
     /**
      * 題名と、貼り付けた本文を保存する。本文が空なら、保存済みの本文はそのまま残す。
      */
-    public function savePastedText(SavePastedText $save): void
+    public function savePastedText(SavePastedText $save, PastedHtmlConverter $converter): void
     {
+        $this->validate(['pastedHtml' => ['nullable', 'string', 'max:'.self::PASTED_HTML_MAX]], attributes: ['pastedHtml' => '本文']);
+
+        if (filled($this->pastedHtml)) {
+            $this->pastedText = $converter->toText($this->pastedHtml, $this->video->url);
+        }
+
         $this->validate([
             'title' => ['required', 'string', 'max:250'],
             'pastedText' => ['nullable', 'string', 'min:50', 'max:'.self::PASTED_TEXT_MAX],
@@ -85,6 +103,8 @@ new #[Title('情報源の詳細')] class extends Component
         $save->handle($this->video, trim($this->title), filled($this->pastedText) ? $this->pastedText : $this->video->pasted_text, auth()->user());
 
         $this->pastedText = '';
+        $this->pastedHtml = '';
+        $this->dispatch('pasted-text-saved');
         session()->now('status', $this->video->hasPastedText() ? '保存しました。「分析する」を押すと、貼り付けた本文で分析します。' : '保存しました。');
     }
 
@@ -117,6 +137,46 @@ new #[Title('情報源の詳細')] class extends Component
         }
 
         unset($this->analyses);
+    }
+
+    /**
+     * YouTube の動画から音声（WAV）を取り出す。数分かかることがあるので、キューで動かし、終わるまで画面を更新する。
+     */
+    public function extractAudio(RequestAudioExtraction $request): void
+    {
+        try {
+            $request->handle($this->video);
+        } catch (\RuntimeException $e) {
+            $this->addError('audio', $e->getMessage());
+        }
+    }
+
+    /**
+     * YouTube の動画・Web ページを完全に破棄する（元に戻せない）。この動画の分析・知識・ファイルも消し、情報源一覧に戻る。
+     */
+    public function purge(PurgeVideo $purge): void
+    {
+        try {
+            $counts = $purge->handle($this->video, auth()->user());
+        } catch (\RuntimeException $e) {
+            $this->addError('purge', $e->getMessage());
+
+            return;
+        }
+
+        session()->flash('status', "「{$this->video->title}」を完全に破棄しました（分析 {$counts['analyses']} 版、概念 {$counts['concepts']} 個、関係 {$counts['edges']} 本）。");
+        $this->redirectRoute('videos.index', navigate: true);
+    }
+
+    /**
+     * 破棄すると消えるものの件数（確認用）。
+     *
+     * @return array{analyses: int, nodes: int, concepts: int, confirmed_concepts: int, edges: int, sources: int}
+     */
+    #[Computed]
+    public function purgePreview(): array
+    {
+        return app(PurgeVideo::class)->preview($this->video);
     }
 
     public function refreshStatistics(RefreshVideoStatistics $refresh): void
@@ -175,7 +235,7 @@ new #[Title('情報源の詳細')] class extends Component
 };
 ?>
 
-<div class="space-y-8" @if ($this->isAnalyzing) wire:poll.2s @endif>
+<div class="space-y-8" @if ($this->isAnalyzing || $video->isExtractingAudio()) wire:poll.2s @endif>
     <div>
         <a href="{{ route('videos.index') }}" wire:navigate class="text-sm text-[#706f6c] hover:underline dark:text-[#A1A09A]">← 情報源一覧</a>
     </div>
@@ -312,6 +372,49 @@ new #[Title('情報源の詳細')] class extends Component
         </div>
     </section>
 
+    @if ($video->canExtractAudio())
+        <section class="space-y-3">
+            <h2 class="text-lg font-semibold">音声（WAV）</h2>
+            <p class="text-sm text-[#706f6c] dark:text-[#A1A09A]">
+                YouTube の動画から音声だけを取り出し、{{ $video->audioFileName() }}（{{ number_format(config('services.video_audio.sample_rate')) }} Hz・{{ config('services.video_audio.channels') === 1 ? 'モノラル' : 'ステレオ' }}・16 ビット）として保存します。長い動画は数分かかります。
+            </p>
+
+            <div class="flex flex-wrap items-center gap-3">
+                <button
+                    type="button"
+                    wire:click="extractAudio"
+                    wire:loading.attr="disabled"
+                    wire:target="extractAudio"
+                    @disabled($video->isExtractingAudio())
+                    class="rounded-sm bg-[#1b1b18] px-5 py-2 text-sm text-white hover:bg-black disabled:opacity-50 dark:bg-[#EDEDEC] dark:text-[#1b1b18]"
+                >
+                    @if ($video->isExtractingAudio())
+                        取り出し中…
+                    @else
+                        {{ $video->hasAudio() ? '音声を取り出し直す' : '音声を取り出す（WAV）' }}
+                    @endif
+                </button>
+                @if ($video->audio_status === Video::AUDIO_QUEUED)
+                    <span class="text-xs text-[#706f6c] dark:text-[#A1A09A]">順番を待っています（キューのワーカーが動いていないと始まりません）</span>
+                @endif
+            </div>
+            @error('audio') <p class="text-sm text-red-600">{{ $message }}</p> @enderror
+            @if ($video->audio_status === Video::AUDIO_FAILED)
+                <p class="text-sm text-red-600">取り出せませんでした：{{ $video->audio_error }}</p>
+            @endif
+
+            @if ($video->hasAudio())
+                <div class="space-y-1">
+                    <audio controls preload="none" src="{{ $video->audioUrl() }}" class="w-full max-w-xl"></audio>
+                    <p class="flex flex-wrap items-center gap-x-3 text-xs text-[#706f6c] dark:text-[#A1A09A]">
+                        <span>{{ $video->audio_extracted_at?->format('Y-m-d H:i') }} に取り出し</span>
+                        <a href="{{ $video->audioUrl(download: true) }}" class="text-blue-700 hover:underline dark:text-blue-400">{{ $video->audioFileName() }} をダウンロード</a>
+                    </p>
+                </div>
+            @endif
+        </section>
+    @endif
+
     @if ($video->isWebPage())
         <section class="space-y-3">
             <h2 class="text-lg font-semibold">本文を貼り付ける</h2>
@@ -355,10 +458,46 @@ new #[Title('情報源の詳細')] class extends Component
                 </label>
                 @error('title') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
 
-                <label class="block text-sm">
-                    <span class="text-[#706f6c] dark:text-[#A1A09A]">{{ $video->hasPastedText() ? '本文を貼り直す（空のままなら今の本文を使う）' : '本文' }}</span>
-                    <textarea wire:model="pastedText" rows="8" placeholder="ページの本文や AI との会話を貼り付けてください（50 文字以上）" class="mt-1 w-full rounded-sm border border-[#19140035] bg-white px-3 py-1.5 font-mono text-xs dark:border-[#3E3E3A] dark:bg-[#161615]"></textarea>
-                </label>
+                {{--
+                    リッチテキストの入力欄。ページから写すとリンク・画像もそのまま貼れる。貼るときに余計な属性・スクリプトを除き
+                    （resources/js/rich-paste.js）、保存のときに HTML を送って、サーバーで文章にする（PastedHtmlConverter）。
+                --}}
+                <div
+                    class="block text-sm"
+                    x-data="{
+                        tooLarge: false,
+                        sync() {
+                            const html = $refs.editor.textContent.trim() === '' && ! $refs.editor.querySelector('img') ? '' : $refs.editor.innerHTML;
+                            this.tooLarge = html.length > {{ $this::PASTED_HTML_MAX }};
+                            $wire.$set('pastedHtml', this.tooLarge ? '' : html, false);
+                        },
+                        paste(event) {
+                            const html = event.clipboardData.getData('text/html');
+                            const text = event.clipboardData.getData('text/plain');
+                            event.preventDefault();
+                            html ? document.execCommand('insertHTML', false, window.cleanPastedHtml(html)) : document.execCommand('insertText', false, text);
+                            this.sync();
+                        },
+                    }"
+                    x-on:pasted-text-saved.window="$refs.editor.innerHTML = ''; tooLarge = false"
+                >
+                    <span id="pasted-text-label" class="text-[#706f6c] dark:text-[#A1A09A]">{{ $video->hasPastedText() ? '本文を貼り直す（空のままなら今の本文を使う）' : '本文' }}</span>
+                    <div wire:ignore>
+                        <div
+                            x-ref="editor"
+                            contenteditable="true"
+                            role="textbox"
+                            aria-multiline="true"
+                            aria-labelledby="pasted-text-label"
+                            data-placeholder="ページの本文や AI との会話を貼り付けてください（50 文字以上）。リンクと画像もそのまま貼れます"
+                            x-on:paste="paste($event)"
+                            x-on:input="sync()"
+                            class="rich-paste mt-1 max-h-[32rem] min-h-40 w-full overflow-auto break-words rounded-sm border border-[#19140035] bg-white px-3 py-1.5 text-xs dark:border-[#3E3E3A] dark:bg-[#161615]"
+                        ></div>
+                    </div>
+                    <p x-show="tooLarge" x-cloak class="mt-1 text-xs text-red-600">本文が大きすぎて送れません。いくつかに分けて、要る部分だけを貼り付けてください。</p>
+                </div>
+                @error('pastedHtml') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
                 @error('pastedText') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
 
                 <button type="submit" wire:loading.attr="disabled" wire:target="savePastedText" class="rounded-sm border border-[#19140035] px-4 py-1.5 text-sm hover:border-[#1915014a] disabled:opacity-50 dark:border-[#3E3E3A] dark:hover:border-[#62605b]">
@@ -543,6 +682,43 @@ new #[Title('情報源の詳細')] class extends Component
                 </ul>
                 <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">概念名を押すと知識画面が開き、候補の採用・修正・統合ができます。</p>
             @endif
+        </section>
+    @endif
+
+    @if ($video->canPurge())
+        <section class="space-y-3 rounded-sm border border-red-300 p-4 dark:border-red-900">
+            <h2 class="text-lg font-semibold text-red-700 dark:text-red-400">{{ $video->isWebPage() ? 'Web ページ' : '動画' }}を完全に破棄</h2>
+            <p class="text-sm text-[#706f6c] dark:text-[#A1A09A]">
+                この{{ $video->isWebPage() ? 'Web ページ' : '動画' }}を、分析と知識ごと消します。<strong>元に戻せません</strong>（同じ URL を登録し直しても、分析・知識は戻りません）。
+            </p>
+            @php($preview = $this->purgePreview)
+            <ul class="list-disc pl-5 text-sm">
+                <li>分析 {{ $preview['analyses'] }} 版と、表紙・音声のファイル</li>
+                <li>
+                    この{{ $video->isWebPage() ? 'Web ページ' : '動画' }}のほかに出典のない概念 {{ $preview['concepts'] }} 個
+                    @if ($preview['confirmed_concepts'] > 0)
+                        <span class="text-red-700 dark:text-red-400">（うち確認済み {{ $preview['confirmed_concepts'] }} 個）</span>
+                    @endif
+                </li>
+                <li>動画・分析のノードを含むノード {{ $preview['nodes'] }} 個、関係 {{ $preview['edges'] }} 本、出典 {{ $preview['sources'] }} 件</li>
+            </ul>
+            <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">他の情報源にも出典のある概念、設計判断・実装、AI 使用量の記録は残します（消した概念との関係だけ切れます）。</p>
+            <button
+                type="button"
+                wire:click="purge"
+                wire:confirm="「{{ $video->title }}」を完全に破棄しますか？分析 {{ $preview['analyses'] }} 版・概念 {{ $preview['concepts'] }} 個（確認済み {{ $preview['confirmed_concepts'] }} 個）・関係 {{ $preview['edges'] }} 本も消え、元に戻せません。"
+                wire:loading.attr="disabled"
+                wire:target="purge"
+                @disabled($this->isAnalyzing || $video->isExtractingAudio())
+                class="rounded-sm bg-red-700 px-5 py-2 text-sm text-white hover:bg-red-800 disabled:opacity-50"
+            >
+                <span wire:loading.remove wire:target="purge">{{ $video->isWebPage() ? 'Web ページ' : '動画' }}を完全に破棄</span>
+                <span wire:loading wire:target="purge">破棄しています…</span>
+            </button>
+            @if ($this->isAnalyzing || $video->isExtractingAudio())
+                <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">分析・音声の取り出しが終わるまで破棄できません。</p>
+            @endif
+            @error('purge') <p class="text-sm text-red-600">{{ $message }}</p> @enderror
         </section>
     @endif
 </div>

@@ -531,7 +531,7 @@ new #[Title('知識の詳細')] class extends Component
             </div>
 
             @if ($node->status !== KnowledgeNode::STATUS_DEPRECATED)
-                <details class="{{ $card }}">
+                <details wire:ignore.self class="{{ $card }}">
                     <summary class="cursor-pointer text-sm font-semibold">関係を追加</summary>
                     <form wire:submit="addRelation" class="mt-3 space-y-2 text-sm">
                         <p class="{{ $muted }}">「{{ $node->title }}」→ 関係 → 接続先</p>
@@ -561,7 +561,7 @@ new #[Title('知識の詳細')] class extends Component
             @endif
 
             @if ($this->canCreateImplementation)
-                <details class="{{ $card }}">
+                <details wire:ignore.self class="{{ $card }}">
                     <summary class="cursor-pointer text-sm font-semibold">この設計判断の実装を作る</summary>
                     <form wire:submit="createImplementation" class="mt-3 space-y-2 text-sm">
                         <p class="{{ $muted }}">新しい実装 →「実装する」→「{{ $node->title }}」の関係で登録します。作ったあと、実装の画面でコードの場所をつなぎます。</p>
@@ -575,7 +575,7 @@ new #[Title('知識の詳細')] class extends Component
             @endif
 
             @if ($this->canLinkCode)
-                <details class="{{ $card }}" @if ($this->codeLinks->isEmpty()) open @endif>
+                <details wire:ignore.self class="{{ $card }}" @if ($this->codeLinks->isEmpty()) open @endif>
                     <summary class="cursor-pointer text-sm font-semibold">コードの場所をつなぐ</summary>
                     <form wire:submit="addCodeLink" class="mt-3 space-y-2 text-sm">
                         <input type="search" wire:model.live.debounce.300ms="codePath" placeholder="ファイルをパスの一部で検索（例：Runway）" aria-label="ファイル" class="{{ $input }} font-mono">
@@ -608,7 +608,7 @@ new #[Title('知識の詳細')] class extends Component
             @endif
 
             @if ($this->canCreateDecision)
-                <details class="{{ $card }}">
+                <details wire:ignore.self class="{{ $card }}">
                     <summary class="cursor-pointer text-sm font-semibold">この概念から設計判断を作る</summary>
                     <form wire:submit="createDecision" class="mt-3 space-y-2 text-sm">
                         <p class="{{ $muted }}">新しい設計判断 →「着想元とする」→「{{ $node->title }}」の関係で登録します。</p>
@@ -622,7 +622,7 @@ new #[Title('知識の詳細')] class extends Component
             @endif
 
             @if ($this->canMerge)
-                <details class="{{ $card }}">
+                <details wire:ignore.self class="{{ $card }}">
                     <summary class="cursor-pointer text-sm font-semibold">別のノードに統合</summary>
                     <form wire:submit="merge" class="mt-3 space-y-2 text-sm">
                         <p class="{{ $muted }}">このノードの関係と根拠を統合先に移し、このノードは廃止します。</p>

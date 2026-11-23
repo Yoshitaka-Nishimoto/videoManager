@@ -12,3 +12,49 @@
     --font-sans: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
         'Segoe UI Symbol', 'Noto Color Emoji';
 }
+
+/* 「本文を貼り付ける」のリッチテキストの入力欄（情報源の詳細）。貼った見出し・箇条書き・リンク・画像が分かるようにする。 */
+.rich-paste:empty::before {
+    content: attr(data-placeholder);
+    color: #706f6c;
+}
+
+.rich-paste a {
+    color: var(--color-blue-700);
+    text-decoration: underline;
+}
+
+.rich-paste img {
+    display: inline-block;
+    max-width: 100%;
+    max-height: 16rem;
+}
+
+.rich-paste h1,
+.rich-paste h2,
+.rich-paste h3,
+.rich-paste h4 {
+    margin: 0.5em 0 0.25em;
+    font-weight: 600;
+}
+
+.rich-paste ul {
+    list-style: disc;
+    padding-left: 1.5em;
+}
+
+.rich-paste ol {
+    list-style: decimal;
+    padding-left: 1.5em;
+}
+
+.rich-paste pre {
+    white-space: pre-wrap;
+    font-family: var(--font-mono);
+}
+
+.rich-paste td,
+.rich-paste th {
+    border: 1px solid #19140035;
+    padding: 0 0.25em;
+}

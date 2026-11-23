@@ -69,6 +69,18 @@ return [
         'dimensions' => 1536,
     ],
 
+    // YouTube の動画から音声（WAV）を取り出す（public_docs/video_audio.md）。yt-dlp で音声だけを取得し、ffmpeg で WAV にする。
+    // yt-dlp は YouTube の取得に JavaScript の実行環境を使う（コンテナには Node.js がある）。
+    'video_audio' => [
+        'yt_dlp' => env('YT_DLP_BINARY', storage_path('app/tools/yt-dlp')),
+        'js_runtimes' => env('YT_DLP_JS_RUNTIMES', 'node'),
+        'ffmpeg' => env('FFMPEG_BINARY', 'ffmpeg'),
+        'sample_rate' => (int) env('VIDEO_AUDIO_SAMPLE_RATE', 44100),
+        'channels' => (int) env('VIDEO_AUDIO_CHANNELS', 1),
+        // 取得と変換のそれぞれの打ち切り（秒）。長い動画は取得に時間がかかる。
+        'timeout' => (int) env('VIDEO_AUDIO_TIMEOUT', 1200),
+    ],
+
     'slack' => [
         'notifications' => [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),

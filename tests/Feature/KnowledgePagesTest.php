@@ -210,6 +210,8 @@ class KnowledgePagesTest extends TestCase
         $concept = KnowledgeNode::factory()->create(['title' => '入力画像の品質確認']);
 
         Livewire::test('pages::knowledge.show', ['node' => $implementation])
+            // 接続先を検索して再描画しても、開いた「関係を追加」が閉じないように、details 自身の属性は Livewire に書き換えさせない。
+            ->assertSeeHtml('<details wire:ignore.self')
             ->set('relationSearch', '品質')
             ->assertSee('入力画像の品質確認')
             ->set('relationTypeId', (string) KnowledgeRelationType::where('key', 'implements')->value('id'))
