@@ -81,7 +81,7 @@ bin/knowledge-graph update   # 先に graphify update . でコードのグラフ
 ```
 
 - 出力：`graphify-out/knowledge/graphify-out/graph.html`。元の `graphify-out/graph.html` は変えない。
-- 処理：`php artisan knowledge:graph`（Sail のコンテナ）で graph.json を書き出し、`graphify cluster-only graphify-out/knowledge --no-label`（WSL）で graph.html を作る。AI は使わない。
+- 処理：`php artisan knowledge:graph`（Sail のコンテナ）で graph.json を書き出し、`graphify cluster-only graphify-out/knowledge --no-label`（WSL）で分け直し、`graphify export html --node-limit 20000` で graph.html を作る（graphify は 5,000 ノードを超えるとコミュニティの集約表示にして、ノードを検索できなくなるため。2026-11-28 に 5,152 ノードで超えた）。AI は使わない。
 - 知識のノードは名称の先頭に `[概念]`・`[設計判断]`・`[実装]` などを付ける。Source には知識の画面の URL を入れる（graph.html の Source 欄は文字だけなので、コピーして開く）。
 - エッジの関係名：知識のエッジは `knowledge_<関係キー>`（例：`knowledge_implements`）、実装 → コードは `knowledge_implemented_in`。確認済みは実線、候補は点線。
 - 廃止済みのノード・エッジ・コードの対応は含めない。

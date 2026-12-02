@@ -115,6 +115,8 @@ class KnowledgeEmbedder
                 ->generate(config('services.knowledge_embeddings.provider'), $this->model()));
 
             foreach ($chunk->values() as $index => $node) {
+                // \Log::debug("KnowledgeEmbedder: embedding node {$node->id} ({$node->node_type}) with model {$node}");
+
                 // 埋め込みを保存しても、ノードの内容は変わらないので、作り直しのジョブを呼ばない。
                 $node->forceFill([
                     'embedding' => $response->embeddings[$index],

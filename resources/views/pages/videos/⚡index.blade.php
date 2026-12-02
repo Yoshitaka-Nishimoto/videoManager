@@ -10,6 +10,7 @@ use App\Services\Files\PersonalFileReader;
 use App\Services\Web\WebPageException;
 use App\Services\YouTube\YouTubeException;
 use App\Services\YouTube\YouTubeVideoId;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
@@ -48,6 +49,18 @@ new #[Title('情報源一覧')] class extends Component
 
     #[Url]
     public string $sort = 'registered';
+
+    /** キーワード検索。空白で区切った語をすべて含む情報源を探す（題名・チャンネル名・説明・要約。並び順・ジャンルと AND）。 */
+    #[Url]
+    public string $q = '';
+
+    /** キーワード検索で見る列。 */
+    private const SEARCH_COLUMNS = ['title', 'channel_title', 'description', 'summary'];
+
+    public function updatedQ(): void
+    {
+        $this->resetPage();
+    }
 
     public function updatedGenre(): void
     {
@@ -161,11 +174,32 @@ new #[Title('情報源一覧')] class extends Component
             ->with('latestAnalysis')
             ->when($this->genre === self::GENRE_NONE, fn ($query) => $query->whereNull('genre'))
             ->when(array_key_exists($this->genre, VideoProduction::GENRES), fn ($query) => $query->where('genre', $this->genre))
+            ->tap(fn ($query) => $this->applyKeywords($query))
             // 未評価・統計のない情報源（Web ページなど）は後ろに回す。同じ値の中は登録の新しい順。
             ->when($this->sort === 'rating', fn ($query) => $query->orderByRaw('user_rating desc nulls last'))
             ->when($this->sort === 'views', fn ($query) => $query->orderByRaw('view_count desc nulls last'))
             ->latest('id')
             ->paginate(12);
+    }
+
+    /**
+     * 語ごとに、どれかの列に含まれるものに絞る（大文字・小文字は区別しない）。% と _ は文字として探す。
+     *
+     * @param  Builder<Video>  $query
+     */
+    private function applyKeywords(Builder $query): void
+    {
+        $keywords = preg_split('/[\s　]+/u', trim($this->q), -1, PREG_SPLIT_NO_EMPTY);
+
+        foreach (array_slice($keywords, 0, 10) as $keyword) {
+            $pattern = '%'.addcslashes($keyword, '\\%_').'%';
+
+            $query->where(function (Builder $query) use ($pattern) {
+                foreach (self::SEARCH_COLUMNS as $column) {
+                    $query->orWhereLike($column, $pattern);
+                }
+            });
+        }
     }
 };
 ?>
@@ -230,7 +264,14 @@ new #[Title('情報源一覧')] class extends Component
     </section>
 
     <section>
-        <div class="mb-4 flex justify-end gap-2 text-sm">
+        <div class="mb-4 flex flex-wrap justify-end gap-2 text-sm">
+            <input
+                type="search"
+                wire:model.live.debounce.400ms="q"
+                placeholder="キーワード（題名・説明・要約など）"
+                aria-label="キーワードで探す"
+                class="min-w-0 flex-1 rounded-sm border border-[#19140035] bg-white px-2 py-1 sm:max-w-xs dark:border-[#3E3E3A] dark:bg-[#161615]"
+            >
             <select wire:model.live="sort" aria-label="並び順" class="rounded-sm border border-[#19140035] bg-white px-2 py-1 dark:border-[#3E3E3A] dark:bg-[#161615]">
                 @foreach ($this::SORTS as $key => $name)
                     <option value="{{ $key }}">{{ $name }}</option>
@@ -245,7 +286,9 @@ new #[Title('情報源一覧')] class extends Component
             </select>
         </div>
 
-        @if ($this->videos->isEmpty() && $genre !== '')
+        @if ($this->videos->isEmpty() && trim($q) !== '')
+            <p class="text-sm text-[#706f6c] dark:text-[#A1A09A]">「{{ trim($q) }}」に一致する情報源はありません。</p>
+        @elseif ($this->videos->isEmpty() && $genre !== '')
             <p class="text-sm text-[#706f6c] dark:text-[#A1A09A]">このジャンルの情報源はありません。</p>
         @elseif ($this->videos->isEmpty())
             <p class="text-sm text-[#706f6c] dark:text-[#A1A09A]">まだ情報源が登録されていません。YouTube の動画や、公式サイト・GitHub などの URL を貼って登録してください。</p>

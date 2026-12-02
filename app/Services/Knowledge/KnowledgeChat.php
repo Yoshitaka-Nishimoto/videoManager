@@ -8,6 +8,7 @@ use App\Models\KnowledgeNode;
 use App\Models\User;
 use App\Services\Ai\TextAi;
 use App\Services\AiUsage\AiUsageRecorder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Laravel\Ai\Contracts\ConversationStore;
 use Laravel\Ai\Models\Conversation;
@@ -109,6 +110,53 @@ class KnowledgeChat
     public function latestConversationId(User $user): ?string
     {
         return $this->store->latestConversationId(Conversation::participantType($user), $user->getKey(), KnowledgeAssistant::class);
+    }
+
+    /** 質問の履歴に出す件数の上限。 */
+    public const HISTORY_LIMIT = 50;
+
+    /**
+     * 本人がこれまでにした知識への質問（すべての会話）。新しい順。
+     *
+     * @return list<array{id: string, text: string, asked_at: ?Carbon}>
+     */
+    public function questionHistory(User $user, int $limit = self::HISTORY_LIMIT): array
+    {
+        return ConversationMessage::query()
+            ->where('participant_type', Conversation::participantType($user))
+            ->where('participant_id', $user->getKey())
+            ->where('agent', KnowledgeAssistant::class)
+            ->where('role', 'user')
+            ->latest('created_at')
+            ->latest('id')
+            ->limit($limit)
+            ->get(['id', 'content', 'created_at'])
+            ->map(fn (ConversationMessage $message) => ['id' => $message->id, 'text' => trim((string) $message->content), 'asked_at' => $message->created_at])
+            ->filter(fn (array $question) => $question['text'] !== '')
+            ->values()
+            ->all();
+    }
+
+    /**
+     * 本人の質問の履歴の 1 件の文と、その質問をした会話の ID。本人の質問でなければ null。
+     *
+     * @return array{text: string, conversation_id: string}|null
+     */
+    public function historyQuestion(User $user, string $messageId): ?array
+    {
+        $message = ConversationMessage::query()
+            ->whereKey($messageId)
+            ->where('participant_type', Conversation::participantType($user))
+            ->where('participant_id', $user->getKey())
+            ->where('agent', KnowledgeAssistant::class)
+            ->where('role', 'user')
+            ->first(['content', 'conversation_id']);
+
+        if ($message === null || ! $this->belongsTo($user, $message->conversation_id)) {
+            return null;
+        }
+
+        return ['text' => trim((string) $message->content), 'conversation_id' => $message->conversation_id];
     }
 
     public function belongsTo(User $user, string $conversationId): bool

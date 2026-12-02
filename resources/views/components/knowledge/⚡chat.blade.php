@@ -55,6 +55,42 @@ new class extends Component
         unset($this->messages);
     }
 
+    /** 質問の履歴を開いているか。 */
+    public bool $showHistory = false;
+
+    public function toggleHistory(): void
+    {
+        $this->showHistory = ! $this->showHistory;
+        unset($this->history);
+    }
+
+    /**
+     * 履歴の質問を質問欄に入れ（送りはしない）、その質問をした会話に切り替えて、前回の回答を表示する。
+     */
+    public function useHistory(KnowledgeChat $chat, string $messageId): void
+    {
+        $history = $chat->historyQuestion(auth()->user(), $messageId);
+
+        if ($history === null) {
+            return;
+        }
+
+        $this->conversationId = $history['conversation_id'];
+        $this->question = $history['text'];
+        $this->showHistory = false;
+        $this->resetErrorBag('question');
+        unset($this->messages);
+    }
+
+    /**
+     * @return list<array{id: string, text: string, asked_at: ?\Illuminate\Support\Carbon}>
+     */
+    #[Computed]
+    public function history(): array
+    {
+        return $this->showHistory ? app(KnowledgeChat::class)->questionHistory(auth()->user()) : [];
+    }
+
     public function newConversation(): void
     {
         $this->conversationId = null;
@@ -88,10 +124,31 @@ new class extends Component
         <span class="text-xs text-[#706f6c] dark:text-[#A1A09A]">
             {{ $this->conceptStatus() === KnowledgeChat::STATUS_ANY ? 'すべての状態' : KnowledgeNode::statusLabelFor($this->conceptStatus()) }}の概念{{ $genre !== '' ? '（'.(VideoProduction::GENRES[$genre] ?? $genre).'）' : '' }}と、あなたの個人のデータから答えます
         </span>
+        <button type="button" wire:click="toggleHistory" aria-expanded="{{ $showHistory ? 'true' : 'false' }}" class="ml-auto whitespace-nowrap rounded-sm border border-[#19140035] px-2 py-0.5 text-xs hover:bg-[#f0f0ec] dark:border-[#3E3E3A] dark:hover:bg-[#1f1f1e]">質問履歴</button>
         @if ($conversationId !== null)
-            <button type="button" wire:click="newConversation" class="ml-auto whitespace-nowrap rounded-sm border border-[#19140035] px-2 py-0.5 text-xs hover:bg-[#f0f0ec] dark:border-[#3E3E3A] dark:hover:bg-[#1f1f1e]">新しい会話</button>
+            <button type="button" wire:click="newConversation" class="whitespace-nowrap rounded-sm border border-[#19140035] px-2 py-0.5 text-xs hover:bg-[#f0f0ec] dark:border-[#3E3E3A] dark:hover:bg-[#1f1f1e]">新しい会話</button>
         @endif
     </div>
+
+    @if ($showHistory)
+        <div class="rounded-sm border border-[#19140035] dark:border-[#3E3E3A]">
+            <p class="border-b border-[#19140035] px-3 py-1 text-xs text-[#706f6c] dark:border-[#3E3E3A] dark:text-[#A1A09A]">これまでの質問（新しい順、最大 {{ KnowledgeChat::HISTORY_LIMIT }} 件）。行をクリックすると、質問欄に入ります</p>
+            @if ($this->history === [])
+                <p class="px-3 py-2 text-xs text-[#706f6c] dark:text-[#A1A09A]">まだ質問はありません。</p>
+            @else
+                <ul class="max-h-64 divide-y divide-[#19140015] overflow-y-auto text-sm dark:divide-[#3E3E3A]">
+                    @foreach ($this->history as $item)
+                        <li wire:key="history-{{ $item['id'] }}">
+                            <button type="button" wire:click="useHistory('{{ $item['id'] }}')" class="flex w-full items-baseline gap-3 px-3 py-1.5 text-left hover:bg-[#f0f0ec] dark:hover:bg-[#1f1f1e]">
+                                <span class="whitespace-nowrap font-mono text-xs text-[#706f6c] dark:text-[#A1A09A]">{{ $item['asked_at']?->timezone(config('app.timezone'))->format('Y-m-d H:i') }}</span>
+                                <span class="line-clamp-2">{{ $item['text'] }}</span>
+                            </button>
+                        </li>
+                    @endforeach
+                </ul>
+            @endif
+        </div>
+    @endif
 
     @if ($this->messages !== [])
         <div class="max-h-[32rem] space-y-3 overflow-y-auto text-sm">

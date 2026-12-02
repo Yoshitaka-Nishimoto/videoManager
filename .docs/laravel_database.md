@@ -66,7 +66,7 @@ v : video 関連
 | [[knowledge_edges]]             | 知識エッジ（ノードどうしの関係）                                             |
 | [[knowledge_nodes]]             | 知識ノード（動画・分析・概念・設計判断・実装）                                      |
 | [[knowledge_relation_types]]    | 関係の種類（分析から抽出した・実装する・前提となる など）                                |
-| [[knowledge_revisions]]         | 知識の変更履歴                                                      |
+| [[knowledge_revisions](tables/knowledge_revisions.md)]         | 知識の変更履歴                                                      |
 | [[knowledge_sources ]]          | 知識の出典（動画・分析・時刻・抜き書き）                                         |
 | [[mechanism_findings ]]         | 仕組みの前提条件・不足情報・判断点                                            |
 | [[mechanism_rounds]]            | 仕組みのループの周                                                    |

@@ -1,7 +1,7 @@
 win > wsl -d Ubuntu-26.04
 Ubuntu > sail up -d
 Ubuntu > sail artisan dev
-## ----------------------------------
+## --pg_dump--------------------------------
 pg_dump
 sail exec pgsql pg_dump -U sail -d laravel -Fc > xxx.dump
 . 戻す
@@ -9,7 +9,7 @@ pgsql pg_restore -U sail -d video --clean --if-exists  < xxx.dump
 
 sail exec -T pgsql pg_restore -U sail -d laravel --clean --if-exists < storage/app/backups/laravel_20261108_164458.dump
 
-## ----------------------------------
+## ---sail artisan tinker で、ベクトル検索のやり方。-------------------------------
 > sail artisan tinker で、ベクトル検索のやり方。
 $user     = App\Models\User::find(4);
 $embedder = app(App\Services\Knowledge\KnowledgeEmbedder::class);
@@ -95,3 +95,69 @@ KnowledgeEmbedder.php：概念の埋め込みの元の文に、出典の動画�
 KnowledgeSource.php：出典が増えたり消えたりしたら、その概念の埋め込みを作り直すようにしました。
 design.md、knowledge_tables.md：方針と、作り直して測った結果です。
 KnowledgeEmbeddingTest.php：追加したテストです。
+## ---sail artisan tinker で、ノードの title と embedding を見る。-------------------------------
+> 下を tinker に貼り付けてから、$showNode(82); のように ID を指定する。
+// ---- 知識ノードの title と embedding を見やすく表示する ----
+// 使い方：$showNode(123);          // ID 123 を表示（意味の近いノード 5 件つき）
+//         $showNode(123, 10, 16);  // 近いノード 10 件、ベクトルの先頭 16 個を表示
+$showNode = function (int $id, int $neighbors = 5, int $head = 8): void {
+    $embedder = app(App\Services\Knowledge\KnowledgeEmbedder::class);
+    $node = App\Models\KnowledgeNode::withoutGlobalScopes()->find($id);
+
+    if ($node === null) {
+        echo "ID {$id} のノードはありません。\n";
+        return;
+    }
+
+    $line = str_repeat('─', 60)."\n";
+    $v = $node->embedding;
+
+    echo $line;
+    echo "■ ノード ID {$node->id}\n";
+    echo "  名称　　：{$node->title}\n";
+    echo "  種類　　：{$node->typeLabel()}（{$node->node_type}）\n";
+    echo "  状態　　：".App\Models\KnowledgeNode::statusLabelFor($node->status)."\n";
+    echo '  持ち主　：'.($node->owner_id === null ? '共有' : "利用者 {$node->owner_id}")."\n";
+    echo $line;
+
+    // 埋め込みの元にした文（この文がベクトルに変換されている）
+    echo "■ 埋め込みの元にした文\n";
+    foreach (explode("\n", $embedder->text($node)) as $text) {
+        echo '  '.Illuminate\Support\Str::limit($text, 200)."\n";
+    }
+    echo $line;
+
+    echo "■ 埋め込み（embedding）\n";
+    if ($v === null) {
+        echo "  まだ作られていません（sail artisan で埋め込みを作るコマンドを実行してください）。\n";
+        echo $line;
+        return;
+    }
+
+    $count = count($v);
+    $norm = sqrt(array_sum(array_map(fn ($x) => $x * $x, $v)));
+    echo "  モデル　　　：{$node->embedding_model}\n";
+    echo "  次元数　　　：{$count}\n";
+    echo '  作成日時　　：'.($node->embedded_at?->format('Y-m-d H:i:s') ?? '不明')."\n";
+    echo '  最新か　　　：'.($embedder->isStale($node) ? '古い（名称・説明などが変わったので作り直しが必要）' : '最新')."\n";
+    echo '  最小 / 最大 ：'.round(min($v), 4).' / '.round(max($v), 4)."\n";
+    echo '  平均　　　　：'.round(array_sum($v) / $count, 6)."\n";
+    echo '  長さ（ノルム）：'.round($norm, 4)."\n";
+    echo "  先頭 {$head} 個　：[".implode(', ', array_map(fn ($x) => sprintf('%.4f', $x), array_slice($v, 0, $head))).", …]\n";
+    echo $line;
+
+    // このノードのベクトルで検索したとき、近い順に出るノード
+    if ($neighbors > 0) {
+        echo "■ 意味の近いノード（類似度 1 に近いほど似ている）\n";
+        $embedder->similarTo($v, 0)
+            ->withoutGlobalScopes()
+            ->whereKeyNot($node->id)
+            ->reorder()->orderByDesc('similarity')
+            ->limit($neighbors)
+            ->get()
+            ->each(fn ($n) => printf("  %.3f  ID %-5d [%s] %s\n", $n->similarity, $n->id, $n->typeLabel(), $n->title));
+        echo $line;
+    }
+};
+## 参考：knowledge_nodes SQL
+select id,node_type ,title from knowledge_nodes where description like '%Addness%' order by id;

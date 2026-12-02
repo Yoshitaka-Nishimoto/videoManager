@@ -352,6 +352,50 @@ class KnowledgeChatTest extends TestCase
         $this->assertSame(2, ConversationMessage::where('conversation_id', $conversationId)->count());
     }
 
+    public function test_the_question_history_lists_own_questions_newest_first_and_fills_the_question_box(): void
+    {
+        KnowledgeAssistant::fake([
+            ['answer' => '一つ目の回答。', 'concepts' => []],
+            ['answer' => '二つ目の回答。', 'concepts' => []],
+            ['answer' => '他の利用者への回答。', 'concepts' => []],
+        ]);
+        $chat = app(KnowledgeChat::class);
+
+        $this->travelTo(now()->subDay());
+        $oldConversationId = $chat->ask($this->owner, null, '古い質問');
+        $this->travelBack();
+        // 別の会話の質問も、履歴に出す。
+        $newConversationId = $chat->ask($this->owner, null, '新しい質問');
+        $chat->ask($this->other, null, '他の利用者の質問');
+
+        $history = $chat->questionHistory($this->owner);
+        $this->assertSame(['新しい質問', '古い質問'], array_column($history, 'text'));
+
+        $this->actingAs($this->owner);
+        $component = Livewire::test('knowledge.chat')
+            ->assertSee('質問履歴')
+            ->assertSet('conversationId', $newConversationId)
+            ->assertDontSee('古い質問')
+            ->call('toggleHistory')
+            ->assertSeeHtmlInOrder(["useHistory('{$history[0]['id']}')", "useHistory('{$history[1]['id']}')"])
+            ->assertSee('古い質問')
+            ->assertDontSee('他の利用者の質問')
+            // クリックすると、質問欄に入り、その質問の会話に切り替わって前回の回答が出る。
+            ->call('useHistory', $history[1]['id'])
+            ->assertSet('question', '古い質問')
+            ->assertSet('showHistory', false)
+            ->assertSet('conversationId', $oldConversationId)
+            ->assertSee('一つ目の回答。')
+            ->assertDontSee('二つ目の回答。');
+
+        // 他の利用者の質問は、質問欄に入らず、会話も切り替わらない。
+        $othersId = ConversationMessage::where('participant_id', $this->other->id)->where('role', 'user')->value('id');
+        $component->set('question', '')->call('useHistory', $othersId)
+            ->assertSet('question', '')
+            ->assertSet('conversationId', $oldConversationId)
+            ->assertDontSee('他の利用者への回答。');
+    }
+
     private function edge(KnowledgeNode $source, KnowledgeRelationType $type, KnowledgeNode $target, string $status = KnowledgeNode::STATUS_CONFIRMED): KnowledgeEdge
     {
         return KnowledgeEdge::factory()->create([

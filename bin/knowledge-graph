@@ -37,4 +37,9 @@ esac
 docker compose exec "${tty_flag[@]}" -u sail laravel.test php artisan knowledge:graph
 graphify cluster-only graphify-out/knowledge --no-label
 
+# graphify は 5,000 ノードを超えると graph.html をコミュニティの集約表示にする（知識のノードを検索できなくなる）。
+# ノードごとの表示で作り直す。出力先を知識のフォルダーにし、元の graphify-out/graph.html は変えない。
+GRAPHIFY_OUT=graphify-out/knowledge/graphify-out graphify export html \
+    --graph graphify-out/knowledge/graphify-out/graph.json --node-limit 20000
+
 echo "知識入りの graph.html を作りました：graphify-out/knowledge/graphify-out/graph.html"

@@ -135,6 +135,36 @@ class VideoRegistrationTest extends TestCase
         $this->assertSame(['投資の動画', '評価高AI', '評価低AI', '未評価AI'], $titles());
     }
 
+    public function test_the_video_list_can_be_searched_by_keywords_together_with_the_genre(): void
+    {
+        Video::factory()->create(['title' => 'Graphify 入門', 'description' => '知識グラフを作る', 'genre' => 'ai']);
+        Video::factory()->create(['title' => '台本の書き方', 'summary' => 'graphify で調べた台本の構成', 'genre' => 'video_creation']);
+        Video::factory()->create(['title' => '投資の基本', 'channel_title' => '100%インデックス', 'genre' => 'investment']);
+
+        $component = Livewire::test('pages::videos.index');
+        $titles = fn () => $component->instance()->videos->pluck('title')->sort()->values()->all();
+
+        // 大文字・小文字を区別せず、題名・説明・要約・チャンネル名から探す。
+        $component->set('q', 'GRAPHIFY');
+        $this->assertSame(['Graphify 入門', '台本の書き方'], $titles());
+
+        // 空白（全角も）で区切った語は、すべてを含むものだけ。
+        $component->set('q', 'graphify　台本');
+        $this->assertSame(['台本の書き方'], $titles());
+
+        // ジャンルとも AND。
+        $component->set('q', 'graphify')->set('genre', 'ai');
+        $this->assertSame(['Graphify 入門'], $titles());
+
+        // % は文字として探す。
+        $component->set('genre', '')->set('q', '100%');
+        $this->assertSame(['投資の基本'], $titles());
+        $component->set('q', '%%');
+        $this->assertSame([], $titles());
+
+        $component->set('q', '見つからない語')->assertSee('「見つからない語」に一致する情報源はありません。');
+    }
+
     public function test_the_video_list_renders(): void
     {
         Video::factory()->create(['title' => '登録済みの動画']);
