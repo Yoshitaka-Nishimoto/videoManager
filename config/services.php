@@ -69,6 +69,12 @@ return [
         'dimensions' => 1536,
     ],
 
+    // 知識入りの graph.html・graph.json（bin/knowledge-graph で作る）。html は /knowledge/graph で返し、json は「グラフに質問する」でたどる。
+    'knowledge_graph' => [
+        'html' => base_path('graphify-out/knowledge/graphify-out/graph.html'),
+        'json' => base_path('graphify-out/knowledge/graphify-out/graph.json'),
+    ],
+
     // YouTube の動画から音声（WAV）を取り出す（public_docs/video_audio.md）。yt-dlp で音声だけを取得し、ffmpeg で WAV にする。
     // yt-dlp は YouTube の取得に JavaScript の実行環境を使う（コンテナには Node.js がある）。
     'video_audio' => [

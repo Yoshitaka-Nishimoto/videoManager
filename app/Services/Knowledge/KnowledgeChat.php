@@ -2,6 +2,7 @@
 
 namespace App\Services\Knowledge;
 
+use App\Ai\Agents\GraphAssistant;
 use App\Ai\Agents\KnowledgeAssistant;
 use App\Models\AiUsageLog;
 use App\Models\KnowledgeNode;
@@ -28,6 +29,12 @@ class KnowledgeChat
     /** 回答のメッセージの meta に残す、根拠にした概念の状態のキー。ないとき（以前の回答）は確認済み。 */
     public const STATUS_META_KEY = 'concept_status';
 
+    /** 「グラフに質問する」の回答のメッセージの meta に残す、たどった範囲と回答で挙げたノードのキー。 */
+    public const GRAPH_META_KEY = 'graph';
+
+    /** 知識への質問の会話に残す相手（知識への質問と、グラフへの質問）。 */
+    public const AGENTS = [KnowledgeAssistant::class, GraphAssistant::class];
+
     /** 「状態なし」：状態で絞らず、すべての状態の概念を根拠にする。 */
     public const STATUS_ANY = 'any';
 
@@ -38,6 +45,7 @@ class KnowledgeChat
         private readonly KnowledgeChatContext $context,
         private readonly AiUsageRecorder $usage,
         private readonly ConversationStore $store,
+        private readonly KnowledgeGraphQuery $graphQuery,
     ) {}
 
     /**
@@ -71,6 +79,71 @@ class KnowledgeChat
     }
 
     /**
+     * 「グラフに質問する」：知識入りの graph.json をたどった部分（KnowledgeGraphQuery）を根拠に答え、同じ会話に続けて残す。会話の ID を返す。
+     * 回答で挙げたノード（名称・コードのファイルと行・知識の id）は、回答のメッセージの meta（GRAPH_META_KEY）に残す。
+     *
+     * @param  bool  $withCode  コードどうしの関係もたどるか（false なら知識の関係だけ）
+     *
+     * @throws KnowledgeGraphQueryException graph.json がない・質問に合うノードが見つからないとき
+     */
+    public function askGraph(User $user, ?string $conversationId, string $question, bool $withCode, float $minSimilarity = KnowledgeChatContext::MIN_SIMILARITY): string
+    {
+        if ($conversationId !== null && ! $this->belongsTo($user, $conversationId)) {
+            $conversationId = null;
+        }
+
+        if (! is_file((string) config('services.knowledge_graph.json'))) {
+            throw new KnowledgeGraphQueryException('graph.json がまだありません。bin/knowledge-graph で作ってください。');
+        }
+
+        $context = $this->graphQuery->context($user, $question, $withCode, $minSimilarity);
+
+        if ($context === null) {
+            throw new KnowledgeGraphQueryException('質問に合うノードがグラフに見つかりませんでした。概念の名称やクラス名を質問に入れるか、類似度を下げてお試しください。');
+        }
+
+        $text = TextAi::fromConfig();
+
+        /** @var AgentResponse $response */
+        [$response] = $this->usage->within(AiUsageLog::FEATURE_CHAT, null, fn () => $text->models()->attempt(
+            fn (?string $model) => (new GraphAssistant($context['text'], $withCode))
+                ->continueOrStart($conversationId, $user)
+                ->prompt($question, provider: $text->provider, model: $model),
+            purpose: 'グラフへの質問への回答',
+            context: ['user_id' => $user->id],
+        ));
+
+        $message = $this->latestAnswer($response->conversationId);
+        $output = json_decode((string) $message?->content, true);
+        $nodes = collect(is_array($output) ? ($output['nodes'] ?? []) : [])
+            ->filter(fn ($node) => is_array($node) && isset($context['refs'][$node['ref'] ?? '']))
+            ->unique('ref')
+            ->map(fn (array $node) => [...$context['refs'][$node['ref']], 'reason' => trim((string) ($node['reason'] ?? ''))])
+            ->values()
+            ->all();
+
+        $message?->forceFill(['meta' => [...($message->meta ?? []), self::GRAPH_META_KEY => [
+            'with_code' => $withCode,
+            'entries' => $context['entries'],
+            'nodes' => $context['nodes'],
+            'edges' => $context['edges'],
+            'refs' => $nodes,
+        ]]])->save();
+
+        return $response->conversationId;
+    }
+
+    private function latestAnswer(string $conversationId): ?ConversationMessage
+    {
+        return ConversationMessage::query()
+            ->where('conversation_id', $conversationId)
+            ->where('role', 'assistant')
+            ->latest('created_at')
+            ->latest('id')
+            ->first();
+    }
+
+    /**
      * 根拠にする概念の状態。ジャンルを指定したとき・知らない状態のときは確認済み。
      */
     public static function effectiveStatus(?string $genre, string $status): string
@@ -94,29 +167,30 @@ class KnowledgeChat
      */
     private function rememberContext(string $conversationId, array $similarities, string $status): void
     {
-        $message = ConversationMessage::query()
-            ->where('conversation_id', $conversationId)
-            ->where('role', 'assistant')
-            ->latest('created_at')
-            ->latest('id')
-            ->first();
+        $message = $this->latestAnswer($conversationId);
 
         $message?->forceFill(['meta' => [...($message->meta ?? []), self::SIMILARITIES_META_KEY => $similarities, self::STATUS_META_KEY => $status]])->save();
     }
 
     /**
-     * 本人の、この相手との最新の会話。
+     * 本人の、知識への質問・グラフへの質問の最新の会話。
      */
     public function latestConversationId(User $user): ?string
     {
-        return $this->store->latestConversationId(Conversation::participantType($user), $user->getKey(), KnowledgeAssistant::class);
+        return ConversationMessage::query()
+            ->where('participant_type', Conversation::participantType($user))
+            ->where('participant_id', $user->getKey())
+            ->whereIn('agent', self::AGENTS)
+            ->latest('created_at')
+            ->latest('id')
+            ->value('conversation_id');
     }
 
     /** 質問の履歴に出す件数の上限。 */
     public const HISTORY_LIMIT = 50;
 
     /**
-     * 本人がこれまでにした知識への質問（すべての会話）。新しい順。
+     * 本人がこれまでにした知識への質問・グラフへの質問（すべての会話）。新しい順。
      *
      * @return list<array{id: string, text: string, asked_at: ?Carbon}>
      */
@@ -125,7 +199,7 @@ class KnowledgeChat
         return ConversationMessage::query()
             ->where('participant_type', Conversation::participantType($user))
             ->where('participant_id', $user->getKey())
-            ->where('agent', KnowledgeAssistant::class)
+            ->whereIn('agent', self::AGENTS)
             ->where('role', 'user')
             ->latest('created_at')
             ->latest('id')
@@ -148,7 +222,7 @@ class KnowledgeChat
             ->whereKey($messageId)
             ->where('participant_type', Conversation::participantType($user))
             ->where('participant_id', $user->getKey())
-            ->where('agent', KnowledgeAssistant::class)
+            ->whereIn('agent', self::AGENTS)
             ->where('role', 'user')
             ->first(['content', 'conversation_id']);
 
@@ -168,7 +242,9 @@ class KnowledgeChat
      * 会話のやりとり。回答はおすすめの概念（本人が見られる、質問したときに選んだ状態の概念だけ）を付けて返す。
      * おすすめの概念は、根拠に選んだときの類似度の高い順に並べる（類似度のない概念は、AI が返した順で後ろに）。
      *
-     * @return list<array{role: string, text: string, concepts: list<array{node: KnowledgeNode, reason: string, similarity: ?float}>}>
+     * @return list<array{role: string, text: string, status: ?string, graph: ?array{with_code: bool, nodes: int, edges: int, refs: list<array{label: string, type: string, file: ?string, location: ?string, knowledge_id: ?int, reason: string, node: ?KnowledgeNode}>}, concepts: list<array{node: KnowledgeNode, reason: string, similarity: ?float}>}>
+     *                                                                                                                                                                                                                                                                                                                                                      graph はグラフへの質問の回答だけ
+     *                                                                                                                                                                                                                                                                                                                                                      status は回答の根拠にした概念の状態（質問は null）
      */
     public function messages(User $user, string $conversationId): array
     {
@@ -183,22 +259,35 @@ class KnowledgeChat
             ->orderBy('id')
             ->get()
             ->map(fn (ConversationMessage $message) => $message->role === 'user'
-                ? ['role' => 'user', 'text' => (string) $message->content, 'concepts' => [], 'similarities' => [], 'status' => null]
+                ? ['role' => 'user', 'text' => (string) $message->content, 'concepts' => [], 'similarities' => [], 'status' => null, 'graph' => null]
                 : [
                     'role' => 'assistant',
                     ...$this->decodeAnswer((string) $message->content),
                     'similarities' => (array) ($message->meta[self::SIMILARITIES_META_KEY] ?? []),
                     'status' => (string) ($message->meta[self::STATUS_META_KEY] ?? KnowledgeNode::STATUS_CONFIRMED),
+                    'graph' => is_array($message->meta[self::GRAPH_META_KEY] ?? null) ? $message->meta[self::GRAPH_META_KEY] : null,
                 ])
             ->filter(fn (array $message) => $message['text'] !== '' || $message['concepts'] !== [])
             ->values();
 
         $nodes = $this->visibleConcepts($user, $messages->flatMap(fn (array $message) => array_column($message['concepts'], 'id')));
+        // グラフの回答で挙げた知識（種類は問わない）。本人が見られるものだけリンクにする。
+        $graphIds = $messages->flatMap(fn (array $message) => array_filter(array_column($message['graph']['refs'] ?? [], 'knowledge_id')))->unique()->values();
+        $graphNodes = $graphIds->isEmpty() ? collect() : KnowledgeNode::query()->visibleTo($user->id)->whereIn('id', $graphIds->all())->get()->keyBy('id');
 
         return $messages
             ->map(fn (array $message) => [
                 'role' => $message['role'],
                 'text' => $message['text'],
+                'status' => $message['status'],
+                'graph' => $message['graph'] === null ? null : [
+                    'with_code' => (bool) ($message['graph']['with_code'] ?? false),
+                    'nodes' => (int) ($message['graph']['nodes'] ?? 0),
+                    'edges' => (int) ($message['graph']['edges'] ?? 0),
+                    'refs' => collect($message['graph']['refs'] ?? [])
+                        ->map(fn (array $ref) => [...$ref, 'node' => isset($ref['knowledge_id']) ? $graphNodes->get($ref['knowledge_id']) : null])
+                        ->all(),
+                ],
                 'concepts' => collect($message['concepts'])
                     ->filter(fn (array $concept) => $nodes->has($concept['id']) && in_array($message['status'], [self::STATUS_ANY, $nodes[$concept['id']]->status], true))
                     ->unique('id')

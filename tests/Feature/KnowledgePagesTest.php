@@ -28,6 +28,122 @@ class KnowledgePagesTest extends TestCase
         $this->actingAs(User::factory()->create());
     }
 
+    public function test_the_knowledge_graph_url_is_not_taken_as_a_node_id(): void
+    {
+        // knowledge/{node} より前に置いているので、graph をノードの id として探さない。
+        config(['services.knowledge_graph.html' => $this->fakeGraphHtml()]);
+
+        $this->get('/knowledge/graph')->assertOk();
+        $this->assertSame('knowledge.graph', request()->route()?->getName());
+    }
+
+    public function test_the_knowledge_graph_shows_only_what_is_reachable_from_the_node(): void
+    {
+        config(['services.knowledge_graph.html' => $this->fakeGraphHtml()]);
+
+        // 1 → 2 → 3 は知識の関係。1 → code（実装 → コード）の先の code → other は、コードどうしなのでたどらない。4 はつながっていない。
+        $html = $this->get('/knowledge/graph?node=1')->assertOk()->getContent();
+
+        $this->assertStringContainsString('"http_localhost_knowledge_2"', $html);
+        $this->assertStringContainsString('"http_localhost_knowledge_3"', $html);
+        $this->assertStringContainsString('"app_code"', $html);
+        $this->assertStringNotContainsString('"app_other"', $html);
+        $this->assertStringNotContainsString('"http_localhost_knowledge_4"', $html);
+        $this->assertStringContainsString('focusNode("http_localhost_knowledge_1")', $html);
+        $this->assertStringContainsString('4 nodes &middot; 3 edges', $html);
+
+        $html = $this->get('/knowledge/graph?node=1&depth=1')->assertOk()->getContent();
+        $this->assertStringNotContainsString('"http_localhost_knowledge_3"', $html);
+
+        $this->get('/knowledge/graph?node=99')->assertNotFound();
+        $this->get('/knowledge/graph?node=abc')->assertSessionHasErrors('node');
+    }
+
+    public function test_the_knowledge_graph_can_show_the_same_range_as_the_ai(): void
+    {
+        $related = KnowledgeRelationType::where('key', 'related_to')->firstOrFail();
+        $implements = KnowledgeRelationType::where('key', KnowledgeRelationType::KEY_IMPLEMENTS)->firstOrFail();
+        $analyzes = KnowledgeRelationType::where('key', 'analyzes')->firstOrFail();
+        $concept = fn (string $title) => KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => $title]);
+        $edge = fn (KnowledgeNode $from, KnowledgeRelationType $type, KnowledgeNode $to, string $status = KnowledgeNode::STATUS_CONFIRMED) => KnowledgeEdge::factory()->create(['source_node_id' => $from->id, 'target_node_id' => $to->id, 'relation_type_id' => $type->id, 'status' => $status]);
+
+        $entry = $concept('入口');
+        $first = $concept('1段目');
+        $second = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_IMPLEMENTATION, 'title' => '2段目']);
+        $third = $concept('3段目');
+        $byCandidate = $concept('候補の関係の先');
+        $analysis = KnowledgeNode::factory()->forAnalysis()->create();
+        $viaAnalysis = $concept('分析の先');
+        $edges = [
+            $edge($entry, $related, $first),
+            $edge($second, $implements, $first),
+            $edge($second, $related, $third),
+            $edge($entry, $related, $byCandidate, KnowledgeNode::STATUS_CANDIDATE),
+            $edge($analysis, $analyzes, $entry),
+            $edge($analysis, $analyzes, $viaAnalysis),
+        ];
+
+        $id = fn (KnowledgeNode $node) => 'http_localhost_knowledge_'.$node->id;
+        config(['services.knowledge_graph.html' => $this->fakeGraphHtml(
+            array_map($id, [$entry, $first, $second, $third, $byCandidate, $analysis, $viaAnalysis]),
+            array_map(fn (KnowledgeEdge $e) => [$id($e->sourceNode), $id($e->targetNode), 'knowledge_'.$e->relationType->key], $edges),
+        )]);
+
+        // AI と同じ範囲：確認済みの関係を 2 段まで。候補の関係・分析のノードは通らない。
+        $html = $this->get("/knowledge/graph?node={$entry->id}&mode=ai")->assertOk()->getContent();
+        foreach ([$entry, $first, $second] as $node) {
+            $this->assertStringContainsString('"'.$id($node).'"', $html);
+        }
+        foreach ([$third, $byCandidate, $analysis, $viaAnalysis] as $node) {
+            $this->assertStringNotContainsString('"'.$id($node).'"', $html);
+        }
+        $this->assertStringContainsString('3 nodes &middot; 2 edges &middot; AI と同じ範囲', $html);
+
+        // 関係のグラフ（mode なし）は、候補の関係や分析も通る。
+        $html = $this->get("/knowledge/graph?node={$entry->id}")->assertOk()->getContent();
+        $this->assertStringContainsString('"'.$id($byCandidate).'"', $html);
+        $this->assertStringContainsString('"'.$id($viaAnalysis).'"', $html);
+
+        $this->get("/knowledge/graph?node={$entry->id}&mode=other")->assertSessionHasErrors('mode');
+    }
+
+    /**
+     * RAW_NODES・RAW_EDGES を 1 行ずつ持つ、graphify の graph.html と同じ形の小さなファイル。
+     *
+     * @param  list<string>|null  $nodeIds
+     * @param  list<array{0: string, 1: string, 2: string}>|null  $edgeList  [接続元, 接続先, ラベル]
+     */
+    private function fakeGraphHtml(?array $nodeIds = null, ?array $edgeList = null): string
+    {
+        $nodeIds ??= ['http_localhost_knowledge_1', 'http_localhost_knowledge_2', 'http_localhost_knowledge_3', 'http_localhost_knowledge_4', 'app_code', 'app_other'];
+        $edgeList ??= [
+            ['http_localhost_knowledge_1', 'http_localhost_knowledge_2', 'knowledge_implements'],
+            ['http_localhost_knowledge_3', 'http_localhost_knowledge_2', 'knowledge_related_to'],
+            ['http_localhost_knowledge_1', 'app_code', 'knowledge_implemented_in'],
+            ['app_code', 'app_other', 'calls'],
+        ];
+        $nodes = array_map(fn (string $id) => ['id' => $id, 'label' => $id], $nodeIds);
+        $edges = array_map(fn (array $edge) => ['from' => $edge[0], 'to' => $edge[1], 'label' => $edge[2]], $edgeList);
+
+        $path = tempnam(sys_get_temp_dir(), 'graph').'.html';
+        file_put_contents($path, implode("\n", [
+            '<html><body><div id="stats">6 nodes &middot; 4 edges</div><script>',
+            'const RAW_NODES = '.json_encode($nodes).';',
+            'const RAW_EDGES = '.json_encode($edges).';',
+            '</script>',
+            '</body></html>',
+        ]));
+
+        return $path;
+    }
+
+    public function test_guests_cannot_open_the_knowledge_graph(): void
+    {
+        auth()->logout();
+
+        $this->get('/knowledge/graph')->assertRedirect('/login');
+    }
+
     public function test_the_list_shows_candidates_first_and_filters_by_status(): void
     {
         KnowledgeNode::factory()->create(['title' => '候補の概念']);

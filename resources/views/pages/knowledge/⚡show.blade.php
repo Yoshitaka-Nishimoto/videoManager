@@ -439,6 +439,13 @@ new #[Title('知識の詳細')] class extends Component
 <div class="space-y-6">
     <div class="flex items-center justify-between">
         <a href="{{ route('knowledge.index') }}" wire:navigate class="text-sm {{ $muted }} hover:underline">← 知識一覧</a>
+        @unless ($node->isPersonal())
+            {{-- graph.html は共有の知識だけなので、個人のノードには出さない。 --}}
+            <span class="flex gap-4">
+                <a href="{{ route('knowledge.graph', ['node' => $node->id]) }}" target="_blank" rel="noopener" class="text-sm {{ $muted }} hover:underline">関係のグラフを開く ↗</a>
+                <a href="{{ route('knowledge.graph', ['node' => $node->id, 'mode' => 'ai']) }}" target="_blank" rel="noopener" class="text-sm {{ $muted }} hover:underline" title="知識への質問でこのノードを入口にしたとき、AI に渡す関係と同じ範囲（確認済み）">AI と同じ範囲 ↗</a>
+            </span>
+        @endunless
     </div>
 
     @if (session('status'))

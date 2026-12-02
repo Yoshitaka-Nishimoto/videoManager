@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Ai\Agents\GraphAssistant;
 use App\Ai\Agents\KnowledgeAssistant;
 use App\Models\AiUsageLog;
 use App\Models\KnowledgeEdge;
@@ -14,6 +15,7 @@ use App\Models\VideoProduction;
 use App\Services\Knowledge\KnowledgeChat;
 use App\Services\Knowledge\KnowledgeChatContext;
 use App\Services\Knowledge\KnowledgeEmbedder;
+use App\Services\Knowledge\KnowledgeNeighborhood;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Ai\Embeddings;
@@ -48,7 +50,9 @@ class KnowledgeChatTest extends TestCase
             ->assertSee('知識に質問する')
             // 考え中の表示は、質問を送っている間だけ Livewire が表示する（wire:loading）。
             ->assertSee('wire:loading.inline-flex', false)
-            ->assertSee('wire:target="ask"', false)
+            ->assertSee('wire:target="ask, askGraph"', false)
+            ->assertSee('グラフに質問する')
+            ->assertSee('wire:model="graphScope"', false)
             ->assertSee('AI が回答を考えています…');
         $this->get(route('knowledge.index'))->assertDontSee('知識に質問する');
     }
@@ -92,7 +96,11 @@ class KnowledgeChatTest extends TestCase
             ->assertSee('ALP高値の確認')
             ->assertDontSee('他人の個人の概念')
             ->assertDontSee('まだ候補の概念')
-            ->assertDontSee('存在しない');
+            ->assertDontSee('存在しない')
+            // 共有の概念には関係のグラフへのリンクを出す。graph.html にない個人の概念には出さない。
+            ->assertSee(route('knowledge.graph', ['node' => $shared->id, 'depth' => KnowledgeNeighborhood::DEPTH]))
+            ->assertSee(route('knowledge.graph', ['node' => $shared->id, 'mode' => 'ai', 'status' => KnowledgeNode::STATUS_CONFIRMED]))
+            ->assertDontSee(route('knowledge.graph', ['node' => $mine->id, 'depth' => KnowledgeNeighborhood::DEPTH]));
 
         KnowledgeAssistant::assertPrompted(function (AgentPrompt $prompt) {
             $instructions = (string) $prompt->agent->instructions();
@@ -394,6 +402,71 @@ class KnowledgeChatTest extends TestCase
             ->assertSet('question', '')
             ->assertSet('conversationId', $oldConversationId)
             ->assertDontSee('他の利用者への回答。');
+    }
+
+    public function test_the_graph_can_be_asked_with_or_without_code(): void
+    {
+        $concept = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_CONCEPT, 'title' => '入力画像の品質確認', 'description' => '生成の前に入力画像を確かめる。']);
+        $implementation = KnowledgeNode::factory()->confirmed()->create(['node_type' => KnowledgeNode::TYPE_IMPLEMENTATION, 'title' => '入力画像の検査']);
+        $k = fn (KnowledgeNode $node) => 'http_localhost_knowledge_'.$node->id;
+
+        // 実装 —実装する→ 概念、実装 → コード（InputImageChecker）、コード —calls→ Http（コードどうし）。
+        $path = tempnam(sys_get_temp_dir(), 'graph').'.json';
+        file_put_contents($path, json_encode([
+            'nodes' => [
+                ['id' => $k($concept), 'label' => '[概念] 入力画像の品質確認', 'file_type' => 'concept'],
+                ['id' => $k($implementation), 'label' => '[実装] 入力画像の検査', 'file_type' => 'concept'],
+                ['id' => 'app_checker', 'label' => 'InputImageChecker', 'file_type' => 'code', 'source_file' => 'app/Services/Runway/InputImageChecker.php', 'source_location' => 'L12'],
+                ['id' => 'app_http', 'label' => 'HttpClientForRunway', 'file_type' => 'code', 'source_file' => 'app/Services/Runway/HttpClientForRunway.php', 'source_location' => 'L8'],
+            ],
+            'links' => [
+                ['source' => $k($implementation), 'target' => $k($concept), 'relation' => 'knowledge_implements', 'confidence' => 'EXTRACTED'],
+                ['source' => $k($implementation), 'target' => 'app_checker', 'relation' => 'knowledge_implemented_in', 'confidence' => 'EXTRACTED'],
+                ['source' => 'app_checker', 'target' => 'app_http', 'relation' => 'calls', 'confidence' => 'INFERRED'],
+            ],
+        ]));
+        config(['services.knowledge_graph.json' => $path]);
+
+        GraphAssistant::fake([
+            ['answer' => '入力画像の品質確認は InputImageChecker で実装されています。', 'nodes' => [['ref' => 'n1', 'reason' => '入口'], ['ref' => 'n2', 'reason' => '次に見る'], ['ref' => 'n99', 'reason' => '一覧にない']]],
+            ['answer' => '知識だけの回答です。', 'nodes' => []],
+        ]);
+        $this->actingAs($this->owner);
+
+        // コード：概念の名称と、質問の英字の名前（InputImageChecker）が入口。コードどうしの関係もたどる。
+        $chat = Livewire::test('knowledge.chat')
+            ->set('question', '入力画像の品質確認は InputImageChecker からどこを呼んでいますか')
+            ->call('askGraph')
+            ->assertHasNoErrors()
+            ->assertSee('グラフから回答（コード）')
+            ->assertSee('入力画像の品質確認は InputImageChecker で実装されています。')
+            ->assertDontSee('一覧にない');
+
+        GraphAssistant::assertPrompted(fn (AgentPrompt $prompt) => str_contains($instructions = (string) $prompt->agent->instructions(), 'HttpClientForRunway')
+            && str_contains($instructions, 'app/Services/Runway/InputImageChecker.php L12')
+            && str_contains($instructions, '生成の前に入力画像を確かめる。')
+            && str_contains($instructions, '（INFERRED：推測）'));
+
+        $answer = ConversationMessage::where('agent', GraphAssistant::class)->where('role', 'assistant')->latest('id')->first();
+        $this->assertTrue($answer->meta[KnowledgeChat::GRAPH_META_KEY]['with_code']);
+        $this->assertCount(2, $answer->meta[KnowledgeChat::GRAPH_META_KEY]['refs']);
+
+        // 同じ会話に続き、質問の履歴にも出る。
+        $this->assertSame($chat->get('conversationId'), app(KnowledgeChat::class)->latestConversationId($this->owner));
+        $this->assertSame('入力画像の品質確認は InputImageChecker からどこを呼んでいますか', app(KnowledgeChat::class)->questionHistory($this->owner)[0]['text']);
+
+        // 知識：知識の関係だけをたどるので、コードどうしの先（HttpClientForRunway）は渡さない。
+        $chat->set('graphScope', 'knowledge')
+            ->set('question', '入力画像の品質確認は InputImageChecker からどこを呼んでいますか')
+            ->call('askGraph')
+            ->assertHasNoErrors()
+            ->assertSee('グラフから回答（知識）');
+
+        GraphAssistant::assertPrompted(fn (AgentPrompt $prompt) => str_contains($instructions = (string) $prompt->agent->instructions(), 'InputImageChecker')
+            && ! str_contains($instructions, 'HttpClientForRunway'));
+
+        // 合うノードがなければ AI に聞かない。
+        $chat->set('question', 'こんにちは')->call('askGraph')->assertHasErrors('question')->assertSee('質問に合うノードがグラフに見つかりませんでした');
     }
 
     private function edge(KnowledgeNode $source, KnowledgeRelationType $type, KnowledgeNode $target, string $status = KnowledgeNode::STATUS_CONFIRMED): KnowledgeEdge

@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Admin\CodeChangeController;
+use App\Http\Controllers\KnowledgeGraphController;
 use App\Http\Controllers\ProductionAssetFileController;
 use App\Http\Controllers\ProductionRenderFileController;
 use App\Http\Controllers\RemotionStudioController;
@@ -20,6 +21,8 @@ Route::middleware('auth')->group(function () {
     Route::get('videos/{video}/cover', VideoCoverController::class)->name('videos.cover');
     Route::get('videos/{video}/audio', VideoAudioController::class)->name('videos.audio');
     Route::livewire('knowledge', 'pages::knowledge.index')->name('knowledge.index');
+    // 知識入りの graph.html。?node= で、そのノードから関係でたどれる部分だけ。knowledge/{node} より前に置く。
+    Route::get('knowledge/graph', KnowledgeGraphController::class)->name('knowledge.graph');
     Route::livewire('knowledge/{node}', 'pages::knowledge.show')->name('knowledge.show');
     Route::livewire('ai-usage', 'pages::ai-usage.index')->name('ai-usage.index');
     Route::livewire('productions', 'pages::productions.index')->name('productions.index');
@@ -32,7 +35,6 @@ Route::middleware('auth')->group(function () {
     Route::get('production-assets/{asset}/file', ProductionAssetFileController::class)->name('production-assets.file');
     Route::get('remotion-studio/{path?}', RemotionStudioController::class)->where('path', '.*')->name('remotion-studio');
 });
-
 // TODO: 認証を導入したら auth ミドルウェアに置き換える。それまではローカル環境のみ公開。
 if (app()->environment('local', 'testing')) {
     Route::prefix('admin')->name('admin.')->group(function () {

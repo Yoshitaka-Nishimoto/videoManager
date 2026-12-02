@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Laravel Debugbar の Views などに出る、Livewire の単一ファイルコンポーネント（⚡○○.blade.php）のコンパイル済みファイル
+#   storage/framework/views/livewire/views/ea55c982.blade.php
+#   storage/framework/views/livewire/classes/ea55c982.php
+# から、編集できる元の blade を探す。
+#
+# ファイル名は、元のファイルのパス（プロジェクトのルートから先。例：/resources/views/pages/videos/⚡index.blade.php）の
+# md5 の先頭 8 文字（vendor/livewire/livewire/src/Compiler/CacheManager.php の getHash）。
+#
+# 使い方（WSL のプロジェクトのルートで）：
+#   bin/livewire-view ea55c982                       # ハッシュから元の blade
+#   bin/livewire-view /var/www/html/storage/framework/views/livewire/views/ea55c982.blade.php
+#   bin/livewire-view                                # すべての対応を一覧
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+hash=""
+if [[ $# -gt 0 ]]; then
+    hash="$(basename "$1")"
+    hash="${hash%%.*}"
+fi
+
+found=0
+while IFS= read -r -d '' file; do
+    h="$(printf '%s' "/${file#./}" | md5sum | cut -c1-8)"
+    if [[ -z "$hash" || "$h" == "$hash" ]]; then
+        printf '%s  %s\n' "$h" "${file#./}"
+        found=1
+    fi
+done < <(find ./resources/views -name '*.blade.php' -print0 | sort -z)
+
+if [[ "$found" -eq 0 ]]; then
+    echo "「${hash}」に当たる blade は見つかりませんでした（resources/views の外か、消したファイルのコンパイル結果です）。" >&2
+    exit 1
+fi
