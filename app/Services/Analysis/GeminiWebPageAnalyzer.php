@@ -98,14 +98,17 @@ class GeminiWebPageAnalyzer implements VideoAnalyzer
     {
         $keyPoints = $this->quotedKeyPoints($output, $content->text);
 
+        $concepts = $this->normalizeConcepts($output, $keyPoints);
+
         return new AnalysisResult(
             summary: trim($output['summary'] ?? ''),
             topics: $this->normalizeTopics($output),
             keyPoints: $keyPoints,
-            concepts: $this->normalizeConcepts($output, $keyPoints),
+            concepts: $concepts,
             model: $model,
             prompt: $prompt,
             source: $content,
+            events: $this->normalizeEvents($output, $keyPoints, $concepts),
         );
     }
 }

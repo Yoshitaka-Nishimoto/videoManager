@@ -73,6 +73,12 @@ class KnowledgeEmbedder
                     ->map(fn ($link) => trim("{$link->path} {$link->symbol}"))
                     ->implode('、'),
             ],
+            KnowledgeNode::TYPE_EVENT => [
+                '出来事（'.KnowledgeNode::eventKindLabelFor($node->event_kind)."）：{$node->title}",
+                "説明：{$node->description}",
+                '日付：'.$node->occurredLabel(),
+                '関わる知識：'.$this->linkedTitles($node, KnowledgeRelationType::KEY_INVOLVES),
+            ],
             KnowledgeNode::TYPE_CONCEPT => [
                 "概念：{$node->title}",
                 "説明：{$node->description}",

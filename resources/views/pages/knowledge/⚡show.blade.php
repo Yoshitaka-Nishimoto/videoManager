@@ -8,9 +8,15 @@ use App\Models\KnowledgeRevision;
 use App\Models\KnowledgeSource;
 use App\Models\Video;
 use App\Services\Knowledge\CodeLocator;
+use App\Services\Knowledge\KnowledgeChat;
 use App\Services\Knowledge\KnowledgeCurator;
 use App\Services\Knowledge\KnowledgeRuleViolation;
+use App\Services\Knowledge\KnowledgeStory;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -56,6 +62,28 @@ new #[Title('知識の詳細')] class extends Component
 
     public string $codeNote = '';
 
+    /** 修正するときの日付（出来事・設計判断・実装）。入力の形は精度による（年：2025、月：2025-10、日：2025-10-04、日時：2025-10-04T13:20）。 */
+    public string $occurredKind = '';
+
+    public string $occurredPrecision = KnowledgeNode::PRECISION_DAY;
+
+    public string $occurredDate = '';
+
+    public string $occurredUntil = '';
+
+    /** 新しい出来事。 */
+    public string $eventKind = KnowledgeNode::EVENT_INCIDENT;
+
+    public string $eventTitle = '';
+
+    public string $eventDescription = '';
+
+    public string $eventPrecision = KnowledgeNode::PRECISION_DAY;
+
+    public string $eventDate = '';
+
+    public string $eventUntil = '';
+
     public function confirm(KnowledgeCurator $curator): void
     {
         $this->run(fn () => $curator->confirmNode($this->node, auth()->user(), $this->reasonOrNull()));
@@ -70,6 +98,10 @@ new #[Title('知識の詳細')] class extends Component
     {
         $this->title = $this->node->title;
         $this->description = (string) $this->node->description;
+        $this->occurredKind = (string) $this->node->event_kind;
+        $this->occurredPrecision = $this->node->occurred_precision ?? KnowledgeNode::PRECISION_DAY;
+        $this->occurredDate = self::inputValue($this->node->occurred_at, $this->occurredPrecision);
+        $this->occurredUntil = self::inputValue($this->node->occurred_until, $this->occurredPrecision);
         $this->editing = true;
     }
 
@@ -78,12 +110,122 @@ new #[Title('知識の詳細')] class extends Component
         $this->validate([
             'title' => 'required|string|max:255',
             'description' => 'nullable|string|max:5000',
-        ], attributes: ['title' => '名称', 'description' => '説明']);
+            ...($this->canHaveDate ? [
+                'occurredPrecision' => ['required', Rule::in(array_keys(KnowledgeNode::precisionLabels()))],
+                'occurredDate' => [$this->node->node_type === KnowledgeNode::TYPE_EVENT ? 'required' : 'nullable', 'string', 'max:20'],
+                'occurredUntil' => 'nullable|string|max:20',
+            ] : []),
+            ...($this->node->node_type === KnowledgeNode::TYPE_EVENT ? ['occurredKind' => ['required', Rule::in(array_keys(KnowledgeNode::eventKindLabels()))]] : []),
+        ], attributes: ['title' => '名称', 'description' => '説明', 'occurredPrecision' => '日付の精度', 'occurredDate' => '日付', 'occurredUntil' => '期間の終わり', 'occurredKind' => '出来事の種類']);
 
         $this->run(function () use ($curator) {
-            $curator->updateNode($this->node, $this->title, $this->description ?: null, auth()->user(), $this->reasonOrNull());
+            DB::transaction(function () use ($curator) {
+                $curator->updateNode($this->node, $this->title, $this->description ?: null, auth()->user(), $this->reasonOrNull());
+
+                if ($this->canHaveDate) {
+                    $curator->updateOccurrence(
+                        $this->node,
+                        $this->occurredKind ?: null,
+                        self::parseDate($this->occurredDate, $this->occurredPrecision),
+                        $this->occurredPrecision,
+                        self::parseDate($this->occurredUntil, $this->occurredPrecision),
+                        auth()->user(),
+                        $this->reasonOrNull(),
+                    );
+                }
+            });
             $this->editing = false;
         });
+    }
+
+    /**
+     * この知識に関わる出来事（出来事なら、この出来事がきっかけで起きた出来事）を記録する。
+     */
+    public function createEvent(KnowledgeCurator $curator): void
+    {
+        $this->validate([
+            'eventKind' => ['required', Rule::in(array_keys(KnowledgeNode::eventKindLabels()))],
+            'eventTitle' => 'required|string|max:255',
+            'eventDescription' => 'nullable|string|max:5000',
+            'eventPrecision' => ['required', Rule::in(array_keys(KnowledgeNode::precisionLabels()))],
+            'eventDate' => 'required|string|max:20',
+            'eventUntil' => 'nullable|string|max:20',
+        ], attributes: ['eventKind' => '出来事の種類', 'eventTitle' => '出来事の名称', 'eventDescription' => '出来事の説明', 'eventPrecision' => '日付の精度', 'eventDate' => '日付', 'eventUntil' => '期間の終わり']);
+
+        $this->run(function () use ($curator) {
+            $event = $curator->createEvent(
+                $this->eventKind,
+                $this->eventTitle,
+                $this->eventDescription ?: null,
+                self::parseDate($this->eventDate, $this->eventPrecision),
+                $this->eventPrecision,
+                self::parseDate($this->eventUntil, $this->eventPrecision),
+                auth()->user(),
+                $this->node,
+                $this->reasonOrNull(),
+            );
+
+            $this->reset('eventKind', 'eventTitle', 'eventDescription', 'eventPrecision', 'eventDate', 'eventUntil');
+            session()->flash('status', "出来事「{$event->title}」（{$event->occurredLabel()}）を記録し、「{$this->node->title}」につなぎました。");
+        });
+    }
+
+    /** 精度を変えたら、入力した日付は形が合わなくなるので消す。 */
+    public function updatedEventPrecision(): void
+    {
+        $this->reset('eventDate', 'eventUntil');
+    }
+
+    public function updatedOccurredPrecision(): void
+    {
+        $this->reset('occurredDate', 'occurredUntil');
+    }
+
+    /**
+     * 入力欄の日付を読む。空なら null。形が合わなければ KnowledgeRuleViolation。
+     */
+    public static function parseDate(string $value, string $precision): ?CarbonInterface
+    {
+        $value = trim($value);
+
+        if ($value === '') {
+            return null;
+        }
+
+        $formats = match ($precision) {
+            KnowledgeNode::PRECISION_YEAR => ['!Y'],
+            KnowledgeNode::PRECISION_MONTH => ['!Y-m'],
+            KnowledgeNode::PRECISION_DATETIME => ['!Y-m-d\TH:i', '!Y-m-d\TH:i:s', '!Y-m-d H:i'],
+            default => ['!Y-m-d'],
+        };
+
+        foreach ($formats as $format) {
+            try {
+                $date = Carbon::createFromFormat($format, $value);
+            } catch (Throwable) {
+                continue;
+            }
+
+            // 2025-13 のようにあふれた値は、別の日付に読み替えられるので受け付けない。
+            if ($date !== null && $date->format(ltrim($format, '!')) === $value) {
+                return $date;
+            }
+        }
+
+        throw new KnowledgeRuleViolation("日付「{$value}」を読めません。精度「".KnowledgeNode::precisionLabels()[$precision]."」の形で入れてください。");
+    }
+
+    /**
+     * 精度に合わせた入力欄の値。
+     */
+    public static function inputValue(?CarbonInterface $at, string $precision): string
+    {
+        return $at?->format(match ($precision) {
+            KnowledgeNode::PRECISION_YEAR => 'Y',
+            KnowledgeNode::PRECISION_MONTH => 'Y-m',
+            KnowledgeNode::PRECISION_DATETIME => 'Y-m-d\TH:i',
+            default => 'Y-m-d',
+        }) ?? '';
     }
 
     public function confirmEdge(KnowledgeEdge $edge, KnowledgeCurator $curator): void
@@ -142,6 +284,18 @@ new #[Title('知識の詳細')] class extends Component
 
             session()->flash('status', "設計判断「{$decision->title}」を作り、「{$this->node->title}」につなぎました。");
             $this->redirectRoute('knowledge.show', $decision, navigate: true);
+        });
+    }
+
+    /**
+     * 動画から制作を作る。設計判断（動画 → 根拠となる → 設計判断）がなければ自動で作り、制作を作る画面へ進む。
+     */
+    public function createProductionFromVideo(KnowledgeCurator $curator): void
+    {
+        $this->run(function () use ($curator) {
+            $decision = $curator->decisionForVideo($this->node, auth()->user(), $this->reasonOrNull());
+
+            $this->redirectRoute('productions.create', ['decision' => $decision->id], navigate: true);
         });
     }
 
@@ -276,6 +430,32 @@ new #[Title('知識の詳細')] class extends Component
     public function symbolCandidates(): array
     {
         return app(CodeLocator::class)->symbolsIn($this->codePath);
+    }
+
+    /**
+     * 年表：このノードに関わる出来事を、きっかけ・結果の関係でたどって日付の順に並べたもの（public_docs/context_tables.md）。
+     *
+     * @return array{nodes: \Illuminate\Support\Collection<int, KnowledgeNode>, edges: \Illuminate\Support\Collection<int, KnowledgeEdge>, involves: \Illuminate\Support\Collection<int, \Illuminate\Support\Collection<int, KnowledgeNode>>}
+     */
+    #[Computed]
+    public function story(): array
+    {
+        return app(KnowledgeStory::class)->around(auth()->user(), collect([$this->node]), KnowledgeChat::STATUS_ANY);
+    }
+
+    /** 日付を持てるノードか（出来事・設計判断・実装）。 */
+    #[Computed]
+    public function canHaveDate(): bool
+    {
+        return in_array($this->node->node_type, [KnowledgeNode::TYPE_EVENT, KnowledgeNode::TYPE_DECISION, KnowledgeNode::TYPE_IMPLEMENTATION], true);
+    }
+
+    /** 出来事を記録できるか（概念・設計判断・実装・出来事から）。 */
+    #[Computed]
+    public function canCreateEvent(): bool
+    {
+        return in_array($this->node->node_type, [KnowledgeNode::TYPE_CONCEPT, KnowledgeNode::TYPE_DECISION, KnowledgeNode::TYPE_IMPLEMENTATION, KnowledgeNode::TYPE_EVENT], true)
+            && $this->node->status !== KnowledgeNode::STATUS_DEPRECATED;
     }
 
     #[Computed]
@@ -424,7 +604,7 @@ new #[Title('知識の詳細')] class extends Component
         }
 
         $this->node->refresh();
-        unset($this->sources, $this->edges, $this->revisions, $this->canMerge, $this->canCreateDecision, $this->canCreateImplementation, $this->canLinkCode, $this->codeLinks, $this->implementations);
+        unset($this->sources, $this->edges, $this->revisions, $this->canMerge, $this->canCreateDecision, $this->canCreateImplementation, $this->canLinkCode, $this->codeLinks, $this->implementations, $this->story, $this->canCreateEvent);
     }
 };
 ?>
@@ -434,6 +614,13 @@ new #[Title('知識の詳細')] class extends Component
     $card = 'rounded-sm border border-[#19140035] p-4 dark:border-[#3E3E3A]';
     $input = 'w-full rounded-sm border border-[#19140035] bg-white px-3 py-1.5 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]';
     $button = 'rounded-sm border border-[#19140035] px-3 py-1 text-sm hover:bg-[#f0f0ec] disabled:opacity-50 dark:border-[#3E3E3A] dark:hover:bg-[#1f1f1e]';
+    // 日付の入力欄の種類（精度による）。
+    $dateInputType = fn (string $precision) => match ($precision) {
+        KnowledgeNode::PRECISION_YEAR => 'number',
+        KnowledgeNode::PRECISION_MONTH => 'month',
+        KnowledgeNode::PRECISION_DATETIME => 'datetime-local',
+        default => 'date',
+    };
 @endphp
 
 <div class="space-y-6">
@@ -491,11 +678,17 @@ new #[Title('知識の詳細')] class extends Component
             <div class="{{ $card }} space-y-3">
                 <div class="flex flex-wrap items-center gap-2 text-xs">
                     <span class="{{ $muted }}">{{ $node->typeLabel() }}</span>
+                    @if ($node->event_kind)
+                        <span class="rounded-full bg-sky-100 px-2 py-0.5 text-sky-900 dark:bg-sky-950 dark:text-sky-200">{{ KnowledgeNode::eventKindLabelFor($node->event_kind) }}</span>
+                    @endif
+                    @if ($node->occurredLabel())
+                        <span class="font-mono" title="出来事が起きた日付（精度：{{ KnowledgeNode::precisionLabels()[$node->occurred_precision] ?? $node->occurred_precision }}）">{{ $node->occurredLabel() }}</span>
+                    @endif
                     <x-knowledge.status-badge :status="$node->status" />
                     @if ($node->isPersonal())
                         <span class="rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-950 dark:text-amber-200" title="個人の情報源から作った知識です。あなただけが見られます">本人だけ</span>
                     @endif
-                    <span class="{{ $muted }}">提案：{{ $node->proposed_by === KnowledgeNode::PROPOSED_BY_AI ? 'AI' : '人' }}</span>
+                    <span class="{{ $muted }}">提案：{{ KnowledgeNode::proposedByLabelFor($node->proposed_by) }}</span>
                 </div>
 
                 @if ($editing)
@@ -504,6 +697,32 @@ new #[Title('知識の詳細')] class extends Component
                         @error('title') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
                         <textarea wire:model="description" rows="4" aria-label="説明" class="{{ $input }}"></textarea>
                         @error('description') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        @if ($this->canHaveDate)
+                            <div class="space-y-2 text-sm">
+                                @if ($node->node_type === KnowledgeNode::TYPE_EVENT)
+                                    <select wire:model="occurredKind" aria-label="出来事の種類" class="{{ $input }}">
+                                        @foreach (KnowledgeNode::eventKindLabels() as $kind => $label)
+                                            <option value="{{ $kind }}">{{ $label }}</option>
+                                        @endforeach
+                                    </select>
+                                    @error('occurredKind') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                                @endif
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <select wire:model.live="occurredPrecision" aria-label="日付の精度" class="rounded-sm border border-[#19140035] bg-white px-2 py-1.5 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                                        @foreach (KnowledgeNode::precisionLabels() as $precision => $label)
+                                            <option value="{{ $precision }}">精度：{{ $label }}</option>
+                                        @endforeach
+                                    </select>
+                                    <input type="{{ $dateInputType($occurredPrecision) }}" @if ($occurredPrecision === KnowledgeNode::PRECISION_YEAR) min="1900" max="2100" placeholder="年" @endif wire:model="occurredDate" aria-label="日付" class="rounded-sm border border-[#19140035] bg-white px-2 py-1 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                                    〜
+                                    <input type="{{ $dateInputType($occurredPrecision) }}" @if ($occurredPrecision === KnowledgeNode::PRECISION_YEAR) min="1900" max="2100" placeholder="年" @endif wire:model="occurredUntil" aria-label="期間の終わり" class="rounded-sm border border-[#19140035] bg-white px-2 py-1 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                                </div>
+                                <p class="text-xs {{ $muted }}">{{ $node->node_type === KnowledgeNode::TYPE_EVENT ? '日付は必須。' : '日付は任意（いつ決めたか・作ったか）。空にすると日付を外します。' }}期間の終わりは、続いた出来事だけ入れます。</p>
+                                @error('occurredPrecision') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                                @error('occurredDate') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                                @error('occurredUntil') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                            </div>
+                        @endif
                         <div class="flex gap-2">
                             <button type="submit" class="{{ $button }}">保存</button>
                             <button type="button" wire:click="$set('editing', false)" class="{{ $button }}">やめる</button>
@@ -537,6 +756,80 @@ new #[Title('知識の詳細')] class extends Component
                 </div>
             </div>
 
+            @if ($this->story['nodes']->isNotEmpty())
+                {{-- 年表：関わる出来事を、きっかけ・結果の関係でたどって日付の順に（KnowledgeStory）。 --}}
+                <section class="{{ $card }} space-y-2">
+                    <h2 class="text-sm font-semibold">年表 <span class="text-xs font-normal {{ $muted }}">{{ $this->story['nodes']->count() }} 件・日付の順</span></h2>
+                    <ol class="space-y-2 border-l-2 border-sky-600 pl-3 text-sm">
+                        @foreach ($this->story['nodes'] as $storyNode)
+                            <li wire:key="story-{{ $storyNode->id }}" class="space-y-0.5">
+                                <p>
+                                    <span class="font-mono text-xs {{ $muted }}">{{ $storyNode->occurredLabel() ?? '日付なし' }}</span>
+                                    <span class="text-xs {{ $muted }}">[{{ $storyNode->node_type === KnowledgeNode::TYPE_EVENT ? KnowledgeNode::eventKindLabelFor($storyNode->event_kind) : KnowledgeNode::typeLabelFor($storyNode->node_type) }}]</span>
+                                    @if ($storyNode->is($node))
+                                        <span class="font-semibold">{{ $storyNode->title }}</span>
+                                    @else
+                                        <a href="{{ route('knowledge.show', $storyNode) }}" wire:navigate class="font-medium hover:underline">{{ $storyNode->title }}</a>
+                                    @endif
+                                    @if ($storyNode->status !== KnowledgeNode::STATUS_CONFIRMED)
+                                        <x-knowledge.status-badge :status="$storyNode->status" />
+                                    @endif
+                                </p>
+                                @foreach ($this->story['edges']->where('source_node_id', $storyNode->id) as $storyEdge)
+                                    @php($storyTarget = $this->story['nodes']->firstWhere('id', $storyEdge->target_node_id))
+                                    @if ($storyTarget)
+                                        <p wire:key="story-edge-{{ $storyEdge->id }}" class="text-xs {{ $muted }}">└ {{ $storyEdge->relationType->label }} → {{ $storyTarget->title }}</p>
+                                    @endif
+                                @endforeach
+                                @if ($this->story['involves']->has($storyNode->id))
+                                    <p class="text-xs {{ $muted }}">関わる：{{ $this->story['involves'][$storyNode->id]->pluck('title')->implode('、') }}</p>
+                                @endif
+                            </li>
+                        @endforeach
+                    </ol>
+                </section>
+            @endif
+
+            @if ($this->canCreateEvent)
+                <details wire:ignore.self class="{{ $card }}">
+                    <summary class="cursor-pointer text-sm font-semibold">{{ $node->node_type === KnowledgeNode::TYPE_EVENT ? 'この出来事がきっかけで起きた出来事を記録' : 'この知識に関わる出来事を記録' }}</summary>
+                    <form wire:submit="createEvent" class="mt-3 space-y-2 text-sm">
+                        <p class="{{ $muted }}">
+                            @if ($node->node_type === KnowledgeNode::TYPE_EVENT)
+                                「{{ $node->title }}」→「きっかけになった」→ 新しい出来事 の関係で登録します。日付はこの出来事より後にします。
+                            @else
+                                新しい出来事 →「関わる」→「{{ $node->title }}」の関係で登録します。
+                            @endif
+                        </p>
+                        <select wire:model="eventKind" aria-label="出来事の種類" class="{{ $input }}">
+                            @foreach (KnowledgeNode::eventKindLabels() as $kind => $label)
+                                <option value="{{ $kind }}">{{ $label }}</option>
+                            @endforeach
+                        </select>
+                        @error('eventKind') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        <input type="text" wire:model="eventTitle" placeholder="出来事の名称（例：知識グラフで関係が多すぎて読めない）" aria-label="出来事の名称" class="{{ $input }}">
+                        @error('eventTitle') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        <textarea wire:model="eventDescription" rows="3" placeholder="説明（任意）：何が起き、なぜそうしたか" aria-label="出来事の説明" class="{{ $input }}"></textarea>
+                        @error('eventDescription') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        <div class="flex flex-wrap items-center gap-2">
+                            <select wire:model.live="eventPrecision" aria-label="日付の精度" class="rounded-sm border border-[#19140035] bg-white px-2 py-1.5 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                                @foreach (KnowledgeNode::precisionLabels() as $precision => $label)
+                                    <option value="{{ $precision }}">精度：{{ $label }}</option>
+                                @endforeach
+                            </select>
+                            <input type="{{ $dateInputType($eventPrecision) }}" @if ($eventPrecision === KnowledgeNode::PRECISION_YEAR) min="1900" max="2100" placeholder="年" @endif wire:model="eventDate" aria-label="日付" class="rounded-sm border border-[#19140035] bg-white px-2 py-1 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                            〜
+                            <input type="{{ $dateInputType($eventPrecision) }}" @if ($eventPrecision === KnowledgeNode::PRECISION_YEAR) min="1900" max="2100" placeholder="年" @endif wire:model="eventUntil" aria-label="期間の終わり" class="rounded-sm border border-[#19140035] bg-white px-2 py-1 text-sm dark:border-[#3E3E3A] dark:bg-[#161615]">
+                        </div>
+                        <p class="text-xs {{ $muted }}">日付は出来事が起きた日（記録する日ではありません）。はっきりしなければ精度を「月」「年」に。期間の終わりは、続いた出来事だけ入れます。</p>
+                        @error('eventPrecision') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        @error('eventDate') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        @error('eventUntil') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
+                        <button type="submit" class="{{ $button }}">記録</button>
+                    </form>
+                </details>
+            @endif
+
             @if ($node->status !== KnowledgeNode::STATUS_DEPRECATED)
                 <details wire:ignore.self class="{{ $card }}">
                     <summary class="cursor-pointer text-sm font-semibold">関係を追加</summary>
@@ -565,6 +858,13 @@ new #[Title('知識の詳細')] class extends Component
 
             @if ($node->node_type === KnowledgeNode::TYPE_DECISION && $node->status !== KnowledgeNode::STATUS_DEPRECATED)
                 <a href="{{ route('productions.create', ['decision' => $node->id]) }}" wire:navigate class="{{ $card }} block text-sm font-semibold hover:underline">この設計判断から制作を作る →</a>
+            @endif
+
+            @if ($node->node_type === KnowledgeNode::TYPE_VIDEO && $node->owner_id === null && $node->status !== KnowledgeNode::STATUS_DEPRECATED)
+                <div class="{{ $card }} space-y-1">
+                    <button type="button" wire:click="createProductionFromVideo" class="text-sm font-semibold hover:underline">この動画から制作を作る →</button>
+                    <p class="text-xs {{ $muted }}">制作の元になる設計判断がなければ、動画の名称と説明から自動で作ります（2 回目からは同じ設計判断を使います）。</p>
+                </div>
             @endif
 
             @if ($this->canCreateImplementation)

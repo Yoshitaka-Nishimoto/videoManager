@@ -83,6 +83,39 @@ class KnowledgeRelationTypeSeeder extends Seeder
                 'allowed_source_types' => $knowledge,
                 'allowed_target_types' => $knowledge,
             ],
+            // 出来事（public_docs/context_tables.md）。因果の 2 つは、元の日付 ≦ 先の日付（KnowledgeCurator で確かめる）。
+            [
+                'key' => KnowledgeRelationType::KEY_CAUSED,
+                'label' => 'きっかけになった',
+                'inverse_label' => 'きっかけ',
+                'description' => 'ある出来事が、別の出来事・設計判断のきっかけになったことを示す。循環は禁止。',
+                'allowed_source_types' => [KnowledgeNode::TYPE_EVENT],
+                'allowed_target_types' => [KnowledgeNode::TYPE_EVENT, KnowledgeNode::TYPE_DECISION],
+            ],
+            [
+                'key' => KnowledgeRelationType::KEY_RESULTED_IN,
+                'label' => '結果として生んだ',
+                'inverse_label' => 'の結果',
+                'description' => '設計判断・実装・出来事の結果として、出来事が起きたことを示す。循環は禁止。',
+                'allowed_source_types' => [KnowledgeNode::TYPE_DECISION, KnowledgeNode::TYPE_IMPLEMENTATION, KnowledgeNode::TYPE_EVENT],
+                'allowed_target_types' => [KnowledgeNode::TYPE_EVENT],
+            ],
+            [
+                'key' => KnowledgeRelationType::KEY_INVOLVES,
+                'label' => '関わる',
+                'inverse_label' => '関わった出来事',
+                'description' => '出来事が、どの概念・設計判断・実装に関わるかを示す。知識から物語に入る入口になる。',
+                'allowed_source_types' => [KnowledgeNode::TYPE_EVENT],
+                'allowed_target_types' => $knowledge,
+            ],
+            [
+                'key' => KnowledgeRelationType::KEY_RECORDED_IN,
+                'label' => '記録された',
+                'inverse_label' => '記録した出来事',
+                'description' => '出来事を、どの動画・分析で知ったかを示す。',
+                'allowed_source_types' => [KnowledgeNode::TYPE_EVENT],
+                'allowed_target_types' => [KnowledgeNode::TYPE_VIDEO, KnowledgeNode::TYPE_ANALYSIS],
+            ],
         ];
 
         foreach ($types as $type) {

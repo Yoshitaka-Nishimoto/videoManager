@@ -40,6 +40,15 @@ class WebPageAnalyst implements Agent, HasStructuredOutput
           - confidence: 本文から確かに言える度合い（0〜1）。
           - key_point: 根拠となる key_points の番号（0始まり）。該当がなければ -1。
           - 「既存の概念」に同じ意味のものがあれば、その名称をそのまま使うこと。
+        - events: 本文に書かれている、いつ起きたかが分かる具体的な出来事（例：リリース、障害、仕様の変更、発表）。0〜5個。
+          一般論や、これからの予想・予定は入れない。該当がなければ空にする。
+          - title: 何が起きたかを10〜30文字の日本語で（例：「v2.0 のリリース」）。
+          - description: 何が起き、なぜ重要かを1〜2文で。本文に書かれた内容だけ。
+          - kind: incident（問題・障害）、discovery（発見・気づき）、deliberation（検討・議論）、change（変更・導入）、outcome（結果・効果）、milestone（発表・節目）のどれか。
+          - date: 出来事が起きた日付。「2025」「2025-10」「2025-10-04」のどれかの形で、本文で分かる細かさまで書く（細かくしないこと）。
+            日付が分からない・相対的な書き方（「去年」など）しかなければ空文字にする。
+          - key_point: 根拠となる key_points の番号（0始まり）。該当がなければ -1。
+          - concepts: 関わる concepts の title（上で返した名称のまま）。0〜3個。
 
         投資のページでは、次のことも守ること：
         - 利回り・価格・金利などの数値は、本文で述べられた時点や前提とあわせて書く。
@@ -71,6 +80,14 @@ class WebPageAnalyst implements Agent, HasStructuredOutput
                 'description' => $schema->string()->required(),
                 'confidence' => $schema->number()->required(),
                 'key_point' => $schema->integer()->required(),
+            ]))->required(),
+            'events' => $schema->array()->items($schema->object([
+                'title' => $schema->string()->required(),
+                'description' => $schema->string()->required(),
+                'kind' => $schema->string()->enum(['incident', 'discovery', 'deliberation', 'change', 'outcome', 'milestone'])->required(),
+                'date' => $schema->string()->required(),
+                'key_point' => $schema->integer()->required(),
+                'concepts' => $schema->array()->items($schema->string())->required(),
             ]))->required(),
         ];
     }

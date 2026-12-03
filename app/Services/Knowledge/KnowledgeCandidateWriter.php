@@ -72,8 +72,11 @@ class KnowledgeCandidateWriter
                 'confirmed_at' => now(),
             ]);
 
+            $conceptNodes = [];
+
             foreach ($result->concepts as $concept) {
                 $conceptNode = $this->conceptNode($concept['title'], $concept['description'], $video->owner_id);
+                $conceptNodes[$concept['title']] = $conceptNode;
 
                 $edge = $this->edge($conceptNode, 'extracted_from', $analysisNode, [
                     'status' => KnowledgeNode::STATUS_CANDIDATE,
@@ -94,7 +97,79 @@ class KnowledgeCandidateWriter
                     ]);
                 }
             }
+
+            foreach ($result->events as $event) {
+                $this->writeEvent($event, $analysis, $analysisNode, $conceptNodes, $result->keyPoints);
+            }
         });
+    }
+
+    /**
+     * 分析で語られた出来事を、出来事の候補として登録する（public_docs/context_tables.md）。
+     * 「記録された → 分析」と「関わる → 概念」の関係も候補でつなぐ。同じ名称・同じ日付の出来事があれば再利用する（分析をやり直したとき）。
+     *
+     * @param  array{title: string, description: string, kind: string, occurred_at: ?string, precision: ?string, key_point: int|null, concepts: list<string>}  $event
+     * @param  array<string, KnowledgeNode>  $conceptNodes  名称 => この分析の概念
+     * @param  list<array<string, mixed>>  $keyPoints
+     */
+    private function writeEvent(array $event, VideoAnalysis $analysis, KnowledgeNode $analysisNode, array $conceptNodes, array $keyPoints): void
+    {
+        $video = $analysis->video;
+
+        $eventNode = KnowledgeNode::query()
+            ->visibleTo($video->owner_id)
+            ->where('node_type', KnowledgeNode::TYPE_EVENT)
+            ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+            ->where('title', $event['title'])
+            ->when($event['occurred_at'] === null, fn ($query) => $query->whereNull('occurred_at'), fn ($query) => $query->where('occurred_at', $event['occurred_at']))
+            ->orderBy('id')
+            ->first();
+
+        if ($eventNode === null) {
+            $eventNode = KnowledgeNode::query()->create([
+                'node_type' => KnowledgeNode::TYPE_EVENT,
+                'event_kind' => $event['kind'],
+                'title' => $event['title'],
+                'description' => $event['description'] ?: null,
+                'occurred_at' => $event['occurred_at'],
+                'occurred_precision' => $event['precision'],
+                'status' => KnowledgeNode::STATUS_CANDIDATE,
+                'proposed_by' => KnowledgeNode::PROPOSED_BY_AI,
+                // 個人の情報源から抜き出した出来事は、本人だけのもの。
+                'owner_id' => $video->owner_id,
+            ]);
+
+            $this->recordRevision($eventNode, KnowledgeRevision::ACTION_CREATE, 'AI が分析から抜き出した出来事', changedBy: null);
+        }
+
+        $recorded = $this->edge($eventNode, KnowledgeRelationType::KEY_RECORDED_IN, $analysisNode, [
+            'status' => KnowledgeNode::STATUS_CANDIDATE,
+            'proposed_by' => KnowledgeNode::PROPOSED_BY_AI,
+        ]);
+
+        $point = $keyPoints[$event['key_point'] ?? -1] ?? null;
+
+        if ($recorded->wasRecentlyCreated) {
+            $recorded->sources()->create([
+                'video_id' => $video->id,
+                'video_analysis_id' => $analysis->id,
+                'start_seconds' => $point['start_seconds'] ?? null,
+                'end_seconds' => $point['end_seconds'] ?? null,
+                'excerpt' => filled($point['quote'] ?? null) ? "{$point['point']}\n「{$point['quote']}」" : ($point['point'] ?? $event['description'] ?: null),
+            ]);
+        }
+
+        foreach ($event['concepts'] as $title) {
+            $concept = $conceptNodes[$title] ?? null;
+
+            // 統合済み・廃止の概念にはつながない（conceptNode は統合先を返すので、ふつうは有効な概念）。
+            if ($concept !== null && $concept->status !== KnowledgeNode::STATUS_DEPRECATED) {
+                $this->edge($eventNode, KnowledgeRelationType::KEY_INVOLVES, $concept, [
+                    'status' => KnowledgeNode::STATUS_CANDIDATE,
+                    'proposed_by' => KnowledgeNode::PROPOSED_BY_AI,
+                ]);
+            }
+        }
     }
 
     /**

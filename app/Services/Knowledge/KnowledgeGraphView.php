@@ -28,6 +28,58 @@ class KnowledgeGraphView
 
     private const EDGES_PREFIX = 'const RAW_EDGES = ';
 
+    /** 出来事のノードのラベルの先頭（KnowledgeGraphExporter が付ける）。 */
+    public const EVENT_LABEL_PREFIX = '[出来事]';
+
+    /** 出来事のノードの色と大きさ。graphify のコミュニティの色（Tableau 10）と重ならない色にする。 */
+    public const EVENT_COLOR = '#F5C518';
+
+    public const EVENT_BORDER = '#9A7B00';
+
+    public const EVENT_SIZE = 22;
+
+    /**
+     * graph.html の出来事のノードを、コミュニティの色ではなく出来事の色・大きさにする（bin/knowledge-graph で作ったあとに一度かける）。
+     * 形が違う graph.html は null。何度かけても同じ結果になる。
+     */
+    public function colorEvents(string $html): ?string
+    {
+        $graph = $this->parse($html);
+
+        if ($graph === null) {
+            return null;
+        }
+
+        $lines = $graph['lines'];
+        $lines[$graph['nodesLine']] = self::NODES_PREFIX.$this->encode($this->colorEventNodes($graph['nodes'])).';';
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $nodes
+     * @return list<array<string, mixed>>
+     */
+    private function colorEventNodes(array $nodes): array
+    {
+        return array_map(function (array $node) {
+            if (! str_starts_with((string) ($node['label'] ?? ''), self::EVENT_LABEL_PREFIX)) {
+                return $node;
+            }
+
+            $node['color'] = [
+                'background' => self::EVENT_COLOR,
+                'border' => self::EVENT_BORDER,
+                'highlight' => ['background' => '#ffffff', 'border' => self::EVENT_BORDER],
+            ];
+            if ((float) ($node['size'] ?? 0) < self::EVENT_SIZE) {
+                $node['size'] = self::EVENT_SIZE;
+            }
+
+            return $node;
+        }, $nodes);
+    }
+
     public function __construct(private readonly KnowledgeNeighborhood $neighborhood) {}
 
     /** graph.html での知識ノードの id（graphify が Source から付け直した id）。 */
@@ -102,7 +154,8 @@ class KnowledgeGraphView
     private function render(array $graph, array $nodes, array $edges, string $start, string $note): string
     {
         $lines = $graph['lines'];
-        $lines[$graph['nodesLine']] = self::NODES_PREFIX.$this->encode($nodes).';';
+        // 色をかける前に作った graph.html でも、絞った表示では出来事の色にする。
+        $lines[$graph['nodesLine']] = self::NODES_PREFIX.$this->encode($this->colorEventNodes($nodes)).';';
         $lines[$graph['edgesLine']] = self::EDGES_PREFIX.$this->encode($edges).';';
         $html = implode("\n", $lines);
 

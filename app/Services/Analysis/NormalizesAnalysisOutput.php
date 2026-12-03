@@ -14,6 +14,9 @@ trait NormalizesAnalysisOutput
     /** プロンプトに含める既存の概念の最大数。 */
     private const EXISTING_CONCEPTS_LIMIT = 100;
 
+    /** 1 回の分析から作る出来事の候補の上限。 */
+    private const MAX_EVENTS = 5;
+
     /**
      * 同じ意味の概念に同じ名称を使わせるため、既存の概念の名称を並べる。
      *
@@ -103,5 +106,74 @@ trait NormalizesAnalysisOutput
             ])
             ->values()
             ->all();
+    }
+
+    /**
+     * 語られた出来事を整える。日付は「2025」「2025-10」「2025-10-04」の形だけ受け付け、形から精度を決める（読めなければ日付なし）。
+     * 種類が分からなければ「節目」、関わる概念はこの分析で抽出した概念の名称だけ残す。
+     *
+     * @param  array<string, mixed>  $output
+     * @param  list<array<string, mixed>>  $keyPoints  補正済みの要点
+     * @param  list<array{title: string}>  $concepts  補正済みの概念
+     * @return list<array{title: string, description: string, kind: string, occurred_at: ?string, precision: ?string, key_point: int|null, concepts: list<string>}>
+     */
+    private function normalizeEvents(array $output, array $keyPoints, array $concepts): array
+    {
+        $conceptTitles = array_column($concepts, 'title');
+
+        return collect($output['events'] ?? [])
+            ->filter(fn ($event) => is_array($event) && filled($event['title'] ?? null))
+            ->unique(fn (array $event) => trim($event['title']).'|'.trim((string) ($event['date'] ?? '')))
+            ->take(self::MAX_EVENTS)
+            ->map(function (array $event) use ($keyPoints, $conceptTitles) {
+                [$occurredAt, $precision] = $this->eventDate((string) ($event['date'] ?? ''));
+
+                return [
+                    'title' => Str::limit(trim($event['title']), 250, ''),
+                    'description' => trim((string) ($event['description'] ?? '')),
+                    'kind' => array_key_exists($event['kind'] ?? '', KnowledgeNode::eventKindLabels()) ? $event['kind'] : KnowledgeNode::EVENT_MILESTONE,
+                    'occurred_at' => $occurredAt,
+                    'precision' => $precision,
+                    'key_point' => isset($keyPoints[$event['key_point'] ?? -1]) ? (int) $event['key_point'] : null,
+                    'concepts' => collect($event['concepts'] ?? [])
+                        ->filter(fn ($title) => is_string($title) && in_array(trim($title), $conceptTitles, true))
+                        ->map(fn (string $title) => trim($title))
+                        ->unique()
+                        ->values()
+                        ->all(),
+                ];
+            })
+            ->values()
+            ->all();
+    }
+
+    /**
+     * 「2025」「2025-10」「2025-10-04」を、日付（Y-m-d。精度に合わせて切り下げ）と精度にする。読めなければ [null, null]。
+     *
+     * @return array{0: ?string, 1: ?string}
+     */
+    private function eventDate(string $date): array
+    {
+        $date = trim($date);
+
+        if (! preg_match('/^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/', $date, $parts)) {
+            return [null, null];
+        }
+
+        $year = (int) $parts[1];
+        $month = isset($parts[2]) ? (int) $parts[2] : 1;
+        $day = isset($parts[3]) ? (int) $parts[3] : 1;
+
+        if ($year < 1000 || ! checkdate($month, $day, $year)) {
+            return [null, null];
+        }
+
+        $precision = match (true) {
+            isset($parts[3]) => KnowledgeNode::PRECISION_DAY,
+            isset($parts[2]) => KnowledgeNode::PRECISION_MONTH,
+            default => KnowledgeNode::PRECISION_YEAR,
+        };
+
+        return [sprintf('%04d-%02d-%02d', $year, $month, $day), $precision];
     }
 }

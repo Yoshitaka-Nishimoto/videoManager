@@ -78,7 +78,8 @@ class KnowledgeGraphExporter
 
         $graph['nodes'] = [...($graph['nodes'] ?? []), ...$nodes->map(fn (KnowledgeNode $node) => [
             'id' => $this->nodeId($node->id),
-            'label' => '['.KnowledgeNode::typeLabelFor($node->node_type).'] '.$node->title,
+            // 出来事は日付を付ける（例：[出来事] 2026-10-04 名称）。
+            'label' => '['.KnowledgeNode::typeLabelFor($node->node_type).'] '.($node->occurred_at !== null && $node->node_type === KnowledgeNode::TYPE_EVENT ? $node->occurredLabel().' ' : '').$node->title,
             '_origin' => 'videomanager',
             'file_type' => 'knowledge',
             'norm_label' => mb_strtolower($node->title),

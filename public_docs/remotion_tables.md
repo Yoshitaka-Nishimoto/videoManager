@@ -109,6 +109,8 @@ queued → running（stage：bundling → rendering → encoding → muxing）�
 | CLI（`npx remotion render`） | Laravel のジョブからコマンドを実行する | 進捗が機械で読める形で出ないため、進捗の記録には向かない |
 | **Node のスクリプト（推奨）** | `renderMedia()` / `renderStill()` を呼ぶ小さなスクリプトを Remotion のプロジェクトに置き、進捗を 1 行ずつ JSON で出力する。Laravel のジョブがそれを読んで `production_renders` を更新する | 進捗・失敗の内容を正確に記録できる |
 
+書き出し準備：制作の一覧の「書き出し準備」ボタンで、見本の静止画（`node scripts/render.mjs fixtures/still-job.json`）を書き出しのキュー（remotion）で実行する（`App\Jobs\PrepareRemotion`）。ブラウザの用意とコードのまとめ（`.bundle-cache`）を先に済ませ、環境が動くことを確かめる。見本なので `production_renders` には記録せず、結果（状態・かかった時間・まとめたコードを使い回したか・失敗の内容）はキャッシュ（`remotion.prepare`）に残して画面に出す。出力は `remotion/out/still-s1.png`。
+
 ## 後で決めること
 
 | 項目 | 選択肢 |

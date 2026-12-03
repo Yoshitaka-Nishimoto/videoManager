@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Jobs\EmbedKnowledgeNodes;
 use App\Models\Concerns\HasOwner;
+use Carbon\CarbonInterface;
 use Database\Factories\KnowledgeNodeFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Scope;
@@ -19,9 +20,14 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
     'node_type',
     'title',
     'description',
+    'occurred_at',
+    'occurred_until',
+    'occurred_precision',
+    'event_kind',
     'status',
     'video_id',
     'video_analysis_id',
+    'code_change_id',
     'merged_into_id',
     'embedding',
     'embedding_model',
@@ -47,6 +53,29 @@ class KnowledgeNode extends Model
 
     public const TYPE_IMPLEMENTATION = 'implementation';
 
+    /** 日付付きの出来事（public_docs/context_tables.md）。 */
+    public const TYPE_EVENT = 'event';
+
+    public const EVENT_INCIDENT = 'incident';
+
+    public const EVENT_DISCOVERY = 'discovery';
+
+    public const EVENT_DELIBERATION = 'deliberation';
+
+    public const EVENT_CHANGE = 'change';
+
+    public const EVENT_OUTCOME = 'outcome';
+
+    public const EVENT_MILESTONE = 'milestone';
+
+    public const PRECISION_DATETIME = 'datetime';
+
+    public const PRECISION_DAY = 'day';
+
+    public const PRECISION_MONTH = 'month';
+
+    public const PRECISION_YEAR = 'year';
+
     public const STATUS_CANDIDATE = 'candidate';
 
     public const STATUS_CONFIRMED = 'confirmed';
@@ -56,6 +85,18 @@ class KnowledgeNode extends Model
     public const PROPOSED_BY_AI = 'ai';
 
     public const PROPOSED_BY_HUMAN = 'human';
+
+    /** 仕組みが自動で作った候補（適用したコードの変更から作った出来事など）。 */
+    public const PROPOSED_BY_SYSTEM = 'system';
+
+    public static function proposedByLabelFor(?string $proposedBy): string
+    {
+        return match ($proposedBy) {
+            self::PROPOSED_BY_AI => 'AI',
+            self::PROPOSED_BY_SYSTEM => '自動',
+            default => '人',
+        };
+    }
 
     /**
      * 名称・説明が変わったら、埋め込みを作り直す。
@@ -96,6 +137,8 @@ class KnowledgeNode extends Model
             'embedding' => AsVector::class,
             'embedded_at' => 'datetime',
             'confirmed_at' => 'datetime',
+            'occurred_at' => 'datetime',
+            'occurred_until' => 'datetime',
         ];
     }
 
@@ -111,7 +154,83 @@ class KnowledgeNode extends Model
             self::TYPE_CONCEPT => '概念',
             self::TYPE_DECISION => '設計判断',
             self::TYPE_IMPLEMENTATION => '実装',
+            self::TYPE_EVENT => '出来事',
         ];
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public static function eventKindLabels(): array
+    {
+        return [
+            self::EVENT_INCIDENT => '問題',
+            self::EVENT_DISCOVERY => '気づき',
+            self::EVENT_DELIBERATION => '検討',
+            self::EVENT_CHANGE => '変更',
+            self::EVENT_OUTCOME => '結果',
+            self::EVENT_MILESTONE => '節目',
+        ];
+    }
+
+    public static function eventKindLabelFor(?string $kind): ?string
+    {
+        return $kind === null ? null : (self::eventKindLabels()[$kind] ?? $kind);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public static function precisionLabels(): array
+    {
+        return [
+            self::PRECISION_DAY => '日',
+            self::PRECISION_DATETIME => '日時',
+            self::PRECISION_MONTH => '月',
+            self::PRECISION_YEAR => '年',
+        ];
+    }
+
+    /**
+     * 日時を精度に合わせて切り下げる（月なら 1 日 0:00、年なら 1 月 1 日 0:00）。
+     */
+    public static function truncateToPrecision(CarbonInterface $at, string $precision): CarbonInterface
+    {
+        return match ($precision) {
+            self::PRECISION_YEAR => $at->copy()->startOfYear(),
+            self::PRECISION_MONTH => $at->copy()->startOfMonth(),
+            self::PRECISION_DAY => $at->copy()->startOfDay(),
+            default => $at->copy()->startOfMinute(),
+        };
+    }
+
+    /**
+     * 精度に合わせた日付の表示（例：2025年、2025-10、2025-10-04、2025-10-04 13:20）。
+     */
+    public static function formatOccurred(?CarbonInterface $at, ?string $precision): ?string
+    {
+        return $at?->format(match ($precision) {
+            self::PRECISION_YEAR => 'Y年',
+            self::PRECISION_MONTH => 'Y-m',
+            self::PRECISION_DATETIME => 'Y-m-d H:i',
+            default => 'Y-m-d',
+        });
+    }
+
+    /**
+     * このノードの日付の表示。期間があれば「始まり〜終わり」。日付がなければ null。
+     */
+    public function occurredLabel(): ?string
+    {
+        $from = self::formatOccurred($this->occurred_at, $this->occurred_precision);
+
+        if ($from === null) {
+            return null;
+        }
+
+        $until = self::formatOccurred($this->occurred_until, $this->occurred_precision);
+
+        return $until === null || $until === $from ? $from : "{$from}〜{$until}";
     }
 
     public static function typeLabelFor(string $type): string
@@ -238,6 +357,16 @@ class KnowledgeNode extends Model
     public function codeLinks(): HasMany
     {
         return $this->hasMany(KnowledgeCodeLink::class);
+    }
+
+    /**
+     * この出来事の元になった、適用したコードの変更。
+     *
+     * @return BelongsTo<CodeChange, $this>
+     */
+    public function codeChange(): BelongsTo
+    {
+        return $this->belongsTo(CodeChange::class);
     }
 
     /**

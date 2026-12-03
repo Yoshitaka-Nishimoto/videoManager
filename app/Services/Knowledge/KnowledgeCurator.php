@@ -9,6 +9,8 @@ use App\Models\KnowledgeRelationType;
 use App\Models\KnowledgeRevision;
 use App\Models\KnowledgeSource;
 use App\Models\User;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\DB;
 
@@ -29,6 +31,12 @@ class KnowledgeCurator
     public function confirmNode(KnowledgeNode $node, User $user, ?string $reason = null): void
     {
         $this->ensureNotDeprecated($node);
+
+        // 分析から抜き出した出来事の候補は、日付が分からないことがある。年表に並べられるよう、日付を入れてから採用する。
+        if ($node->node_type === KnowledgeNode::TYPE_EVENT && $node->occurred_at === null) {
+            throw new KnowledgeRuleViolation('日付のない出来事は採用できません。「修正」で日付を入れてから採用してください。');
+        }
+
         $this->changeStatus($node, KnowledgeNode::STATUS_CONFIRMED, KnowledgeRevision::ACTION_CONFIRM, $user, $reason);
     }
 
@@ -147,6 +155,8 @@ class KnowledgeCurator
             throw new KnowledgeRuleViolation("「{$relationType->label}」は循環を禁止しています。この関係を追加すると循環ができます。");
         }
 
+        $this->ensureChronological($source, $target, $relationType);
+
         return DB::transaction(function () use ($source, $relationType, $target, $user, $reason) {
             $edge = KnowledgeEdge::query()->create([
                 'source_node_id' => $source->id,
@@ -199,6 +209,93 @@ class KnowledgeCurator
     }
 
     /**
+     * 動画から制作を作るための設計判断。動画から「根拠となる」でつながる設計判断（廃止を除く）があればそれを返し、
+     * なければ動画の名称・説明から作る（「動画 → 根拠となる → 設計判断」）。
+     * 動画の分析から抽出した確認済みの概念も「根拠となる」でつなぐ。制作は全員で共有するので、個人の動画からは作れない。
+     */
+    public function decisionForVideo(KnowledgeNode $video, User $user, ?string $reason = null): KnowledgeNode
+    {
+        if ($video->node_type !== KnowledgeNode::TYPE_VIDEO) {
+            throw new KnowledgeRuleViolation('動画のノードからだけ作れます。');
+        }
+
+        if ($video->owner_id !== null) {
+            throw new KnowledgeRuleViolation('制作は全員で共有するので、個人の動画からは作れません。');
+        }
+
+        $this->ensureNotDeprecated($video);
+
+        $relationType = KnowledgeRelationType::query()->where('key', KnowledgeRelationType::KEY_EVIDENCES)->first()
+            ?? throw new KnowledgeRuleViolation('関係の種類「根拠となる」がありません。KnowledgeRelationTypeSeeder を実行してください。');
+
+        $existing = KnowledgeNode::query()
+            ->visibleTo(null)
+            ->where('node_type', KnowledgeNode::TYPE_DECISION)
+            ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+            ->whereIn('id', KnowledgeEdge::query()
+                ->where('source_node_id', $video->id)
+                ->where('relation_type_id', $relationType->id)
+                ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+                ->select('target_node_id'))
+            ->latest('id')
+            ->first();
+
+        if ($existing !== null) {
+            return $existing;
+        }
+
+        return DB::transaction(function () use ($video, $user, $reason, $relationType) {
+            $decision = KnowledgeNode::query()->create([
+                'node_type' => KnowledgeNode::TYPE_DECISION,
+                'title' => mb_substr("「{$video->title}」を元に動画を作る", 0, 255),
+                'description' => $video->description,
+                'status' => KnowledgeNode::STATUS_CONFIRMED,
+                'proposed_by' => KnowledgeNode::PROPOSED_BY_HUMAN,
+                'confirmed_by' => $user->id,
+                'confirmed_at' => now(),
+                'owner_id' => null,
+            ]);
+
+            $this->recordRevision($decision, KnowledgeRevision::ACTION_CREATE, null, $decision->only(['node_type', 'title', 'description', 'status']), $user, $reason ?? "動画「{$video->title}」から作成");
+            $this->addEdge($video, $relationType, $decision, $user, $reason);
+
+            foreach ($this->confirmedConceptsOfVideo($video) as $concept) {
+                $this->addEdge($concept, $relationType, $decision, $user, $reason);
+            }
+
+            return $decision;
+        });
+    }
+
+    /**
+     * 動画の分析（分析対象とする）から抽出した（分析から抽出した）、確認済みの共有の概念。
+     *
+     * @return Collection<int, KnowledgeNode>
+     */
+    private function confirmedConceptsOfVideo(KnowledgeNode $video): Collection
+    {
+        $typeId = fn (string $key) => KnowledgeRelationType::query()->where('key', $key)->value('id');
+
+        $analysisIds = KnowledgeEdge::query()
+            ->where('target_node_id', $video->id)
+            ->where('relation_type_id', $typeId('analyzes'))
+            ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+            ->select('source_node_id');
+
+        return KnowledgeNode::query()
+            ->visibleTo(null)
+            ->where('node_type', KnowledgeNode::TYPE_CONCEPT)
+            ->where('status', KnowledgeNode::STATUS_CONFIRMED)
+            ->whereIn('id', KnowledgeEdge::query()
+                ->whereIn('target_node_id', $analysisIds)
+                ->where('relation_type_id', $typeId('extracted_from'))
+                ->where('status', KnowledgeNode::STATUS_CONFIRMED)
+                ->select('source_node_id'))
+            ->orderBy('id')
+            ->get();
+    }
+
+    /**
      * 設計判断の実装ノードを作り、「実装する」関係で設計判断につなぐ。人が作ったものなので確認済みとして登録する。
      */
     public function createImplementationFromDecision(KnowledgeNode $decision, string $title, ?string $description, User $user, ?string $reason = null): KnowledgeNode
@@ -228,6 +325,132 @@ class KnowledgeCurator
             $this->addEdge($implementation, $relationType, $decision, $user, $reason);
 
             return $implementation;
+        });
+    }
+
+    /**
+     * 日付付きの出来事を作る（public_docs/context_tables.md）。人が作ったものなので確認済みとして登録する。
+     * $from を指定したときは、$from が出来事なら「$from → きっかけになった → 新しい出来事」、
+     * 概念・設計判断・実装なら「新しい出来事 → 関わる → $from」でつなぐ。持ち主は $from と同じにする。
+     */
+    public function createEvent(
+        string $kind,
+        string $title,
+        ?string $description,
+        CarbonInterface $occurredAt,
+        string $precision,
+        ?CarbonInterface $occurredUntil,
+        User $user,
+        ?KnowledgeNode $from = null,
+        ?string $reason = null,
+    ): KnowledgeNode {
+        [$occurredAt, $occurredUntil] = $this->normalizeOccurrence($kind, $occurredAt, $precision, $occurredUntil);
+
+        $relationKey = null;
+
+        if ($from !== null) {
+            $this->ensureNotDeprecated($from);
+
+            $relationKey = match ($from->node_type) {
+                KnowledgeNode::TYPE_EVENT => KnowledgeRelationType::KEY_CAUSED,
+                KnowledgeNode::TYPE_CONCEPT, KnowledgeNode::TYPE_DECISION, KnowledgeNode::TYPE_IMPLEMENTATION => KnowledgeRelationType::KEY_INVOLVES,
+                default => throw new KnowledgeRuleViolation('出来事をつなげるのは、概念・設計判断・実装・出来事のノードだけです。'),
+            };
+        }
+
+        $relationType = $relationKey === null ? null : (KnowledgeRelationType::query()->where('key', $relationKey)->first()
+            ?? throw new KnowledgeRuleViolation('出来事の関係の種類がありません。KnowledgeRelationTypeSeeder を実行してください。'));
+
+        return DB::transaction(function () use ($kind, $title, $description, $occurredAt, $precision, $occurredUntil, $user, $from, $reason, $relationType) {
+            // 個人のノードから作った出来事は、本人だけのものにする（個人の知識の経緯が他の利用者に見えないように）。
+            $event = KnowledgeNode::query()->create([
+                'node_type' => KnowledgeNode::TYPE_EVENT,
+                'event_kind' => $kind,
+                'title' => $title,
+                'description' => $description,
+                'occurred_at' => $occurredAt,
+                'occurred_until' => $occurredUntil,
+                'occurred_precision' => $precision,
+                'status' => KnowledgeNode::STATUS_CONFIRMED,
+                'proposed_by' => KnowledgeNode::PROPOSED_BY_HUMAN,
+                'confirmed_by' => $user->id,
+                'confirmed_at' => now(),
+                'owner_id' => $from?->owner_id,
+            ]);
+
+            $this->recordRevision($event, KnowledgeRevision::ACTION_CREATE, null, $this->occurrenceSnapshot($event, ['node_type', 'title', 'description', 'status']), $user, $reason ?? ($from !== null ? "「{$from->title}」から作成" : null));
+
+            if ($relationType !== null) {
+                $relationType->key === KnowledgeRelationType::KEY_CAUSED
+                    ? $this->addEdge($from, $relationType, $event, $user, $reason)
+                    : $this->addEdge($event, $relationType, $from, $user, $reason);
+            }
+
+            return $event;
+        });
+    }
+
+    /**
+     * ノードの日付（と出来事の種類）を変える。出来事では日付と種類は必須、設計判断・実装では空にできる。
+     * 因果の関係（きっかけ・結果）の日付の順序が逆になる変更は保存しない。
+     */
+    public function updateOccurrence(
+        KnowledgeNode $node,
+        ?string $kind,
+        ?CarbonInterface $occurredAt,
+        ?string $precision,
+        ?CarbonInterface $occurredUntil,
+        User $user,
+        ?string $reason = null,
+    ): void {
+        $this->ensureNotDeprecated($node);
+
+        if (! in_array($node->node_type, [KnowledgeNode::TYPE_EVENT, KnowledgeNode::TYPE_DECISION, KnowledgeNode::TYPE_IMPLEMENTATION], true)) {
+            throw new KnowledgeRuleViolation('日付を持てるのは、出来事・設計判断・実装のノードだけです。');
+        }
+
+        if ($occurredAt === null) {
+            if ($node->node_type === KnowledgeNode::TYPE_EVENT) {
+                throw new KnowledgeRuleViolation('出来事には日付が必要です。');
+            }
+
+            $values = ['occurred_at' => null, 'occurred_until' => null, 'occurred_precision' => null];
+        } else {
+            $kind = $node->node_type === KnowledgeNode::TYPE_EVENT ? $kind : null;
+            [$occurredAt, $occurredUntil] = $this->normalizeOccurrence($kind, $occurredAt, (string) $precision, $occurredUntil, requireKind: $node->node_type === KnowledgeNode::TYPE_EVENT);
+            $values = ['occurred_at' => $occurredAt, 'occurred_until' => $occurredUntil, 'occurred_precision' => $precision];
+        }
+
+        if ($node->node_type === KnowledgeNode::TYPE_EVENT) {
+            $values['event_kind'] = $kind;
+        }
+
+        DB::transaction(function () use ($node, $values, $user, $reason) {
+            $before = $this->occurrenceSnapshot($node);
+            $node->fill($values);
+
+            // 変えた日付で、つながっている因果の関係の順序を確かめる（保存する前に）。
+            $edges = KnowledgeEdge::withoutGlobalScopes()
+                ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+                ->where(fn ($query) => $query->where('source_node_id', $node->id)->orWhere('target_node_id', $node->id))
+                ->whereHas('relationType', fn ($query) => $query->whereIn('key', KnowledgeRelationType::CAUSAL_KEYS))
+                ->with(['relationType', 'sourceNode' => fn ($query) => $query->withoutGlobalScopes(), 'targetNode' => fn ($query) => $query->withoutGlobalScopes()])
+                ->get();
+
+            foreach ($edges as $edge) {
+                $this->ensureChronological(
+                    $edge->source_node_id === $node->id ? $node : $edge->sourceNode,
+                    $edge->target_node_id === $node->id ? $node : $edge->targetNode,
+                    $edge->relationType,
+                );
+            }
+
+            $node->save();
+            $after = $this->occurrenceSnapshot($node);
+
+            if ($before !== $after) {
+                $this->recordRevision($node, KnowledgeRevision::ACTION_UPDATE, $before, $after, $user, $reason);
+            }
         });
     }
 
@@ -358,6 +581,77 @@ class KnowledgeCurator
 
             $this->recordRevision($model, $action, $before, ['status' => $status], $user, $reason);
         });
+    }
+
+    /**
+     * 出来事の種類・精度・期間を確かめ、日付を精度に合わせて切り下げる。
+     *
+     * @return array{0: CarbonInterface, 1: ?CarbonInterface}
+     */
+    private function normalizeOccurrence(?string $kind, CarbonInterface $occurredAt, string $precision, ?CarbonInterface $occurredUntil, bool $requireKind = true): array
+    {
+        if ($requireKind && ! array_key_exists((string) $kind, KnowledgeNode::eventKindLabels())) {
+            throw new KnowledgeRuleViolation('出来事の種類を選んでください。');
+        }
+
+        if (! array_key_exists($precision, KnowledgeNode::precisionLabels())) {
+            throw new KnowledgeRuleViolation('日付の精度を選んでください。');
+        }
+
+        $occurredAt = KnowledgeNode::truncateToPrecision($occurredAt, $precision);
+        $occurredUntil = $occurredUntil === null ? null : KnowledgeNode::truncateToPrecision($occurredUntil, $precision);
+
+        if ($occurredUntil !== null && $occurredUntil->lessThan($occurredAt)) {
+            throw new KnowledgeRuleViolation('期間の終わりは、始まりより後にしてください。');
+        }
+
+        return [$occurredAt, $occurredUntil?->equalTo($occurredAt) ? null : $occurredUntil];
+    }
+
+    /**
+     * 因果の関係（きっかけ・結果）で、元の日付が先の日付より後にならないか。両端に日付があるときだけ確かめる。
+     * 精度が粗い日付（「2025年」など）は幅を持たせ、元のいちばん早い日時が先のいちばん遅い日時より後のときだけ逆転とみなす。
+     */
+    private function ensureChronological(KnowledgeNode $source, KnowledgeNode $target, KnowledgeRelationType $relationType): void
+    {
+        if (! in_array($relationType->key, KnowledgeRelationType::CAUSAL_KEYS, true) || $source->occurred_at === null || $target->occurred_at === null) {
+            return;
+        }
+
+        $targetLatest = match ($target->occurred_precision) {
+            KnowledgeNode::PRECISION_YEAR => $target->occurred_at->copy()->endOfYear(),
+            KnowledgeNode::PRECISION_MONTH => $target->occurred_at->copy()->endOfMonth(),
+            KnowledgeNode::PRECISION_DAY => $target->occurred_at->copy()->endOfDay(),
+            default => $target->occurred_at->copy()->endOfMinute(),
+        };
+
+        if ($source->occurred_at->greaterThan($targetLatest)) {
+            throw new KnowledgeRuleViolation(sprintf(
+                '「%s」（%s）→「%s」→「%s」（%s）は、日付の順序が逆です。元の日付は先の日付より前にしてください。',
+                $source->title,
+                $source->occurredLabel(),
+                $relationType->label,
+                $target->title,
+                $target->occurredLabel(),
+            ));
+        }
+    }
+
+    /**
+     * 変更履歴に残す日付の列（日時は文字列にする）。
+     *
+     * @param  list<string>  $extra
+     * @return array<string, mixed>
+     */
+    private function occurrenceSnapshot(KnowledgeNode $node, array $extra = []): array
+    {
+        return [
+            ...$node->only($extra),
+            'event_kind' => $node->event_kind,
+            'occurred_at' => $node->occurred_at?->toDateTimeString(),
+            'occurred_until' => $node->occurred_until?->toDateTimeString(),
+            'occurred_precision' => $node->occurred_precision,
+        ];
     }
 
     private function ensureNotDeprecated(KnowledgeNode $node, string $message = 'このノードは廃止されています。'): void

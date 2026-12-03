@@ -36,6 +36,15 @@ class VideoAnalyst implements Agent, HasStructuredOutput
           - confidence: 動画の内容から確かに言える度合い（0〜1）。
           - key_point: 根拠となる key_points の番号（0始まり）。該当がなければ -1。
           - 「既存の概念」に同じ意味のものがあれば、その名称をそのまま使うこと。
+        - events: 動画で語られている、いつ起きたかが分かる具体的な出来事（例：製品の発表・リリース、障害、制度の変更、研究の発表、話し手の体験）。0〜5個。
+          一般論や、これからの予想・予定は入れない。該当がなければ空にする。
+          - title: 何が起きたかを10〜30文字で（例：「Gemini 2.5 の発表」）。
+          - description: 何が起き、なぜ重要かを1〜2文で。動画で述べられた内容だけ。
+          - kind: incident（問題・障害）、discovery（発見・気づき）、deliberation（検討・議論）、change（変更・導入）、outcome（結果・効果）、milestone（発表・節目）のどれか。
+          - date: 出来事が起きた日付。「2025」「2025-10」「2025-10-04」のどれかの形で、動画で分かる細かさまで書く（細かくしないこと）。
+            「去年」「先月」などは、入力の「公開日」を基準に読み替える。日付が分からなければ空文字にする。動画の公開日を出来事の日付にしないこと。
+          - key_point: 根拠となる key_points の番号（0始まり）。該当がなければ -1。
+          - concepts: 関わる concepts の title（上で返した名称のまま）。0〜3個。
 
         投資の動画では、次のことも守ること：
         - 利回り・価格・金利などの数値は、動画で述べられた時点や前提とあわせて書く。
@@ -62,6 +71,14 @@ class VideoAnalyst implements Agent, HasStructuredOutput
                 'description' => $schema->string()->required(),
                 'confidence' => $schema->number()->required(),
                 'key_point' => $schema->integer()->required(),
+            ]))->required(),
+            'events' => $schema->array()->items($schema->object([
+                'title' => $schema->string()->required(),
+                'description' => $schema->string()->required(),
+                'kind' => $schema->string()->enum(['incident', 'discovery', 'deliberation', 'change', 'outcome', 'milestone'])->required(),
+                'date' => $schema->string()->required(),
+                'key_point' => $schema->integer()->required(),
+                'concepts' => $schema->array()->items($schema->string())->required(),
             ]))->required(),
         ];
     }

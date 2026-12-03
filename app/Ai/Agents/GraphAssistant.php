@@ -2,6 +2,7 @@
 
 namespace App\Ai\Agents;
 
+use App\Services\Knowledge\KnowledgeChat;
 use Illuminate\Contracts\JsonSchema\JsonSchema;
 use Laravel\Ai\Attributes\Provider;
 use Laravel\Ai\Attributes\Timeout;
@@ -24,14 +25,18 @@ class GraphAssistant implements Agent, Conversational, HasStructuredOutput
     use Promptable, RemembersConversations;
 
     /**
-     * @param  string  $context  たどったノードと関係（KnowledgeGraphQuery::context の text）
-     * @param  bool  $withCode  コードどうしの関係もたどったか
+     * @param  string  $context  たどったノードと関係（KnowledgeGraphQuery::context・KnowledgeStory::context の text）
+     * @param  string  $scope  たどった範囲（KnowledgeChat::GRAPH_SCOPES）
      */
-    public function __construct(private readonly string $context, private readonly bool $withCode) {}
+    public function __construct(private readonly string $context, private readonly string $scope) {}
 
     public function instructions(): Stringable|string
     {
-        $scope = $this->withCode
+        if ($this->scope === KnowledgeChat::SCOPE_STORY) {
+            return $this->storyInstructions();
+        }
+
+        $scope = $this->scope === KnowledgeChat::SCOPE_CODE
             ? '知識（概念・設計判断・実装・動画・分析）と、コード（クラス・メソッド・ファイル）と、それらの関係'
             : '知識（概念・設計判断・実装・動画・分析）と、その関係。コードは実装のつながる先だけ';
 
@@ -50,6 +55,33 @@ class GraphAssistant implements Agent, Conversational, HasStructuredOutput
         - 関係に「推測」と付いているものは、推測であることを answer で伝える。
         - 名称の先頭の [概念]・[設計判断]・[実装]・[分析]・[情報源]・[コード] は種類を表す。
         - コードの関係名（imports・calls・contains・method など）は、そのまま書かずに「読み込む」「呼び出す」「含む」のように日本語にする。
+        - 診断や病名の断定、薬やサプリメントの量など医療行為にあたる具体的な指示をしない。
+
+        {$this->context}
+        TXT;
+    }
+
+    /**
+     * 〇物語：出来事の年表（public_docs/context_tables.md）だけを根拠に、経緯を時系列で答える。
+     */
+    private function storyInstructions(): string
+    {
+        return <<<TXT
+        あなたは、知識の「経緯」を案内するアシスタントです。
+        下の年表（日付付きの出来事と、設計判断・実装を日付の順に並べ、「きっかけになった」「結果として生んだ」の関係を書いたもの）だけを根拠に、
+        利用者の質問に日本語で答えてください。
+
+        - answer: 質問への回答。3〜10文。何が起き、何がきっかけで、どう判断・変更し、どうなったかを、日付の古い順に物語として書く。
+          日付は年表のとおりに書く（「2025年」のように粗い日付は、細かくしない）。
+        - nodes: 回答の根拠にした、または利用者が次に見るとよいノード。0〜8個。経緯の順。
+          - ref: 年表の id（n1, n2 …）。年表にない id は使わないこと。
+          - reason: そのノードを挙げる理由を1文で。
+
+        次のことを守ること：
+        - 年表にない出来事・日付・因果を作らない。年表の順序は日付の順で、因果は「きっかけになった」「結果として生んだ」と書かれたものだけ。
+          日付が近いだけで因果があると書かない。答えるのに足りなければ、足りないことを answer で伝える。
+        - 見出しの [問題]・[気づき]・[検討]・[変更]・[結果]・[節目] は出来事の種類、[設計判断]・[実装]・[概念] はノードの種類を表す。
+        - 「日付なし」のノードは、いつのことか分からないと扱う。
         - 診断や病名の断定、薬やサプリメントの量など医療行為にあたる具体的な指示をしない。
 
         {$this->context}

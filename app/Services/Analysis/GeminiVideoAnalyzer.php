@@ -60,6 +60,8 @@ class GeminiVideoAnalyzer implements VideoAnalyzer
         return implode("\n", [
             "動画タイトル：{$video->title}",
             '動画の長さ：'.($video->duration_seconds !== null ? "{$video->duration_seconds}秒" : '不明'),
+            // 出来事の「去年」「先月」などを日付に読み替える基準。
+            '公開日：'.($video->published_at?->format('Y-m-d') ?? '不明'),
             $this->existingConceptsLine($video),
             '',
             'この動画を分析してください。',
@@ -90,13 +92,16 @@ class GeminiVideoAnalyzer implements VideoAnalyzer
             ->values()
             ->all();
 
+        $concepts = $this->normalizeConcepts($output, $keyPoints);
+
         return new AnalysisResult(
             summary: trim($output['summary'] ?? ''),
             topics: $this->normalizeTopics($output),
             keyPoints: $keyPoints,
-            concepts: $this->normalizeConcepts($output, $keyPoints),
+            concepts: $concepts,
             model: $model,
             prompt: $prompt,
+            events: $this->normalizeEvents($output, $keyPoints, $concepts),
         );
     }
 }

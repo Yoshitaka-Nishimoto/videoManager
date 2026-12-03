@@ -42,4 +42,7 @@ graphify cluster-only graphify-out/knowledge --no-label
 GRAPHIFY_OUT=graphify-out/knowledge/graphify-out graphify export html \
     --graph graphify-out/knowledge/graphify-out/graph.json --node-limit 20000
 
+# 出来事のノードを、コミュニティの色ではなく出来事の色（黄）・大きさにする（public_docs/context_tables.md）。
+docker compose exec "${tty_flag[@]}" -u sail laravel.test php artisan knowledge:graph-colors
+
 echo "知識入りの graph.html を作りました：graphify-out/knowledge/graphify-out/graph.html"

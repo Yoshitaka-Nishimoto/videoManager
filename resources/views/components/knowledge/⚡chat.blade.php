@@ -58,22 +58,22 @@ new class extends Component
         unset($this->messages);
     }
 
-    /** 「グラフに質問する」でたどる範囲。knowledge：知識の関係だけ、code：コードどうしの関係もたどる。 */
-    public string $graphScope = 'code';
+    /** 「グラフに質問する」でたどる範囲（KnowledgeChat::GRAPH_SCOPES）。知識：知識の関係だけ、コード：コードどうしの関係も、物語：出来事の年表。 */
+    public string $graphScope = KnowledgeChat::SCOPE_CODE;
 
     /**
-     * 「グラフに質問する」：知識入りの graph.json をたどった部分を根拠に答える（KnowledgeChat::askGraph）。同じ会話に続ける。
+     * 「グラフに質問する」：知識の関係をたどった部分を根拠に答える（KnowledgeChat::askGraph）。同じ会話に続ける。
      */
     public function askGraph(KnowledgeChat $chat): void
     {
         $this->validate([
             'question' => ['required', 'string', 'max:2000'],
             'minSimilarity' => ['required', 'numeric', 'between:'.KnowledgeChatContext::LOWEST_SIMILARITY.',1'],
-            'graphScope' => ['required', Rule::in(['knowledge', 'code'])],
+            'graphScope' => ['required', Rule::in(array_keys(KnowledgeChat::GRAPH_SCOPES))],
         ], attributes: ['question' => '質問', 'minSimilarity' => '類似度']);
 
         try {
-            $this->conversationId = $chat->askGraph(auth()->user(), $this->conversationId, trim($this->question), $this->graphScope === 'code', $this->minSimilarity);
+            $this->conversationId = $chat->askGraph(auth()->user(), $this->conversationId, trim($this->question), $this->graphScope, $this->minSimilarity);
             $this->reset('question');
         } catch (KnowledgeGraphQueryException $e) {
             $this->addError('question', $e->getMessage());
@@ -189,8 +189,8 @@ new class extends Component
                     <div wire:key="chat-{{ $index }}" class="max-w-[95%] space-y-2">
                         @if ($message['graph'] !== null)
                             <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">
-                                <span class="rounded-full bg-indigo-100 px-2 py-0.5 text-indigo-900 dark:bg-indigo-950 dark:text-indigo-200">グラフから回答（{{ $message['graph']['with_code'] ? 'コード' : '知識' }}）</span>
-                                たどった範囲：{{ $message['graph']['nodes'] }} ノード・{{ $message['graph']['edges'] }} 関係
+                                <span class="rounded-full bg-indigo-100 px-2 py-0.5 text-indigo-900 dark:bg-indigo-950 dark:text-indigo-200">グラフから回答（{{ KnowledgeChat::GRAPH_SCOPES[$message['graph']['scope']] ?? $message['graph']['scope'] }}）</span>
+                                {{ $message['graph']['scope'] === KnowledgeChat::SCOPE_STORY ? '年表' : 'たどった範囲' }}：{{ $message['graph']['nodes'] }} ノード・{{ $message['graph']['edges'] }} 関係
                             </p>
                         @endif
                         <p class="whitespace-pre-line leading-relaxed">{{ $message['text'] }}</p>
@@ -200,7 +200,10 @@ new class extends Component
                                     <li wire:key="chat-{{ $index }}-ref-{{ $refIndex }}">
                                         @if ($ref['node'] !== null)
                                             <a href="{{ route('knowledge.show', $ref['node']) }}" wire:navigate class="font-medium hover:underline">{{ $ref['label'] }}</a>
-                                            <a href="{{ route('knowledge.graph', ['node' => $ref['node']->id]) }}" target="_blank" rel="noopener" class="ml-1 whitespace-nowrap text-blue-700 hover:underline dark:text-blue-400">関係のグラフを開く ↗</a>
+                                            @unless ($ref['node']->isPersonal())
+                                                {{-- graph.html は共有の知識だけ（物語では個人の出来事も挙がる）。 --}}
+                                                <a href="{{ route('knowledge.graph', ['node' => $ref['node']->id]) }}" target="_blank" rel="noopener" class="ml-1 whitespace-nowrap text-blue-700 hover:underline dark:text-blue-400">関係のグラフを開く ↗</a>
+                                            @endunless
                                         @else
                                             <span class="font-medium">{{ $ref['label'] }}</span>
                                             @if ($ref['file'])
@@ -261,8 +264,8 @@ new class extends Component
         @enderror
         <div class="flex items-center gap-3">
             <button type="submit" wire:loading.attr="disabled" wire:target="ask, askGraph" class="rounded-sm border border-[#1b1b18] bg-[#1b1b18] px-4 py-1 text-sm text-white disabled:opacity-50 dark:border-[#EDEDEC] dark:bg-[#EDEDEC] dark:text-[#1b1b18]">質問する</button>
-            {{-- 知識入りの graph.json（bin/knowledge-graph）をたどって答える。「知識」は知識の関係だけ、「コード」はコードどうしの関係もたどる。 --}}
-            <button type="button" wire:click="askGraph" wire:loading.attr="disabled" wire:target="ask, askGraph" class="rounded-sm border border-indigo-700 px-3 py-1 text-sm text-indigo-800 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-400 dark:text-indigo-200 dark:hover:bg-indigo-950" title="知識入りのグラフ（graph.json）を、質問に合うノードから 2 段までたどって答えます">グラフに質問する</button>
+            {{-- 「知識」「コード」は知識入りの graph.json（bin/knowledge-graph）を、「物語」は出来事の年表（KnowledgeStory）をたどって答える。 --}}
+            <button type="button" wire:click="askGraph" wire:loading.attr="disabled" wire:target="ask, askGraph" class="rounded-sm border border-indigo-700 px-3 py-1 text-sm text-indigo-800 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-400 dark:text-indigo-200 dark:hover:bg-indigo-950" title="知識入りのグラフ（graph.json）を質問に合うノードから 2 段までたどるか、物語なら出来事を日付の順に並べて答えます">グラフに質問する</button>
             <div role="radiogroup" aria-label="グラフでたどる範囲" class="flex items-center gap-2 text-xs text-[#706f6c] dark:text-[#A1A09A]">
                 <label class="flex items-center gap-1" title="知識の関係（概念・設計判断・実装・動画・分析）だけをたどる">
                     <input type="radio" wire:model="graphScope" value="knowledge">
@@ -271,6 +274,10 @@ new class extends Component
                 <label class="flex items-center gap-1" title="知識の関係に加えて、コードどうしの関係（読み込む・呼び出すなど）もたどる">
                     <input type="radio" wire:model="graphScope" value="code">
                     コード
+                </label>
+                <label class="flex items-center gap-1" title="質問に関わる出来事を、きっかけ・結果の関係でたどり、日付の順に並べた年表で答える">
+                    <input type="radio" wire:model="graphScope" value="story">
+                    物語
                 </label>
             </div>
             <label class="flex items-center gap-1 text-xs text-[#706f6c] dark:text-[#A1A09A]" title="根拠にする概念の、質問との意味の近さ（0〜1）の下限。高いほど関係の深い概念だけに絞ります">

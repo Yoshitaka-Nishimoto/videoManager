@@ -12,6 +12,8 @@ use App\Models\KnowledgeNode;
 use App\Models\Video;
 use App\Models\VideoAnalysis;
 use App\Models\VideoProduction;
+use App\Services\Knowledge\KnowledgeCurator;
+use App\Services\Knowledge\KnowledgeRuleViolation;
 use App\Services\Web\PastedHtmlConverter;
 use App\Services\YouTube\YouTubeException;
 use Illuminate\Database\Eloquent\Collection;
@@ -142,6 +144,42 @@ new #[Title('情報源の詳細')] class extends Component
     /**
      * YouTube の動画から音声（WAV）を取り出す。数分かかることがあるので、キューで動かし、終わるまで画面を更新する。
      */
+    /**
+     * この情報源から制作を作る。知識の動画ノードから設計判断を自動で用意し（KnowledgeCurator::decisionForVideo）、制作を作る画面へ進む。
+     */
+    public function createProduction(KnowledgeCurator $curator): void
+    {
+        $node = $this->videoNode ?? abort(404);
+
+        try {
+            $decision = $curator->decisionForVideo($node, auth()->user());
+        } catch (KnowledgeRuleViolation $e) {
+            $this->addError('production', $e->getMessage());
+
+            return;
+        }
+
+        $this->redirectRoute('productions.create', ['decision' => $decision->id], navigate: true);
+    }
+
+    /**
+     * 制作の元にできる、知識の動画ノード（共有で廃止されていないもの）。個人の情報源は制作に使えないので null。
+     */
+    #[Computed]
+    public function videoNode(): ?KnowledgeNode
+    {
+        if ($this->video->owner_id !== null) {
+            return null;
+        }
+
+        return KnowledgeNode::query()
+            ->visibleTo(null)
+            ->where('node_type', KnowledgeNode::TYPE_VIDEO)
+            ->where('video_id', $this->video->id)
+            ->where('status', '!=', KnowledgeNode::STATUS_DEPRECATED)
+            ->first();
+    }
+
     public function extractAudio(RequestAudioExtraction $request): void
     {
         try {
@@ -682,6 +720,14 @@ new #[Title('情報源の詳細')] class extends Component
                 </ul>
                 <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">概念名を押すと知識画面が開き、候補の採用・修正・統合ができます。</p>
             @endif
+        </section>
+    @endif
+
+    @if ($this->videoNode)
+        <section class="space-y-1 rounded-sm border border-[#19140035] p-4 dark:border-[#3E3E3A]">
+            <button type="button" wire:click="createProduction" class="text-sm font-semibold hover:underline">この{{ $video->isWebPage() ? 'Web ページ' : '動画' }}から制作を作る →</button>
+            <p class="text-xs text-[#706f6c] dark:text-[#A1A09A]">制作の元になる設計判断がなければ、名称と説明から自動で作ります（2 回目からは同じ設計判断を使います）。</p>
+            @error('production') <p class="text-xs text-red-600">{{ $message }}</p> @enderror
         </section>
     @endif
 

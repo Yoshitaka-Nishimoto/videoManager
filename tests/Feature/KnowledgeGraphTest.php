@@ -141,7 +141,8 @@ class KnowledgeGraphTest extends TestCase
         $this->seed(KnowledgeRelationTypeSeeder::class);
         $this->seed(KnowledgeRelationTypeSeeder::class);
 
-        $this->assertSame(8, KnowledgeRelationType::count());
+        // 知識の 8 種類と、出来事の 4 種類（public_docs/context_tables.md）。
+        $this->assertSame(12, KnowledgeRelationType::count());
         $this->assertTrue(KnowledgeRelationType::where('key', 'related_to')->value('allow_cycle'));
         $this->assertFalse(KnowledgeRelationType::where('key', 'prerequisite_of')->value('allow_cycle'));
     }

@@ -78,6 +78,20 @@ class KnowledgeNodeFactory extends Factory
     }
 
     /**
+     * A dated event node (public_docs/context_tables.md).
+     */
+    public function event(string $occurredAt = '2026-10-04', string $kind = KnowledgeNode::EVENT_INCIDENT, string $precision = KnowledgeNode::PRECISION_DAY): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'node_type' => KnowledgeNode::TYPE_EVENT,
+            'event_kind' => $kind,
+            'occurred_at' => $occurredAt,
+            'occurred_precision' => $precision,
+            'proposed_by' => KnowledgeNode::PROPOSED_BY_HUMAN,
+        ]);
+    }
+
+    /**
      * Indicate that a person has confirmed the node.
      */
     public function confirmed(): static

@@ -35,6 +35,16 @@ class KnowledgeChat
     /** 知識への質問の会話に残す相手（知識への質問と、グラフへの質問）。 */
     public const AGENTS = [KnowledgeAssistant::class, GraphAssistant::class];
 
+    /** 「グラフに質問する」の範囲：知識の関係だけ／知識とコードの関係／出来事の年表（物語）。 */
+    public const SCOPE_KNOWLEDGE = 'knowledge';
+
+    public const SCOPE_CODE = 'code';
+
+    public const SCOPE_STORY = 'story';
+
+    /** 範囲 => 表示名（質問欄の選択肢の順）。 */
+    public const GRAPH_SCOPES = [self::SCOPE_KNOWLEDGE => '知識', self::SCOPE_CODE => 'コード', self::SCOPE_STORY => '物語'];
+
     /** 「状態なし」：状態で絞らず、すべての状態の概念を根拠にする。 */
     public const STATUS_ANY = 'any';
 
@@ -46,6 +56,7 @@ class KnowledgeChat
         private readonly AiUsageRecorder $usage,
         private readonly ConversationStore $store,
         private readonly KnowledgeGraphQuery $graphQuery,
+        private readonly KnowledgeStory $story,
     ) {}
 
     /**
@@ -79,34 +90,44 @@ class KnowledgeChat
     }
 
     /**
-     * 「グラフに質問する」：知識入りの graph.json をたどった部分（KnowledgeGraphQuery）を根拠に答え、同じ会話に続けて残す。会話の ID を返す。
+     * 「グラフに質問する」：知識の関係をたどった部分を根拠に答え、同じ会話に続けて残す。会話の ID を返す。
+     * 知識・コードは知識入りの graph.json（KnowledgeGraphQuery）、物語は DB の出来事の年表（KnowledgeStory）を使う。
      * 回答で挙げたノード（名称・コードのファイルと行・知識の id）は、回答のメッセージの meta（GRAPH_META_KEY）に残す。
      *
-     * @param  bool  $withCode  コードどうしの関係もたどるか（false なら知識の関係だけ）
+     * @param  string  $scope  たどる範囲（self::GRAPH_SCOPES）
      *
-     * @throws KnowledgeGraphQueryException graph.json がない・質問に合うノードが見つからないとき
+     * @throws KnowledgeGraphQueryException graph.json がない・質問に合うノードや出来事が見つからないとき
      */
-    public function askGraph(User $user, ?string $conversationId, string $question, bool $withCode, float $minSimilarity = KnowledgeChatContext::MIN_SIMILARITY): string
+    public function askGraph(User $user, ?string $conversationId, string $question, string $scope, float $minSimilarity = KnowledgeChatContext::MIN_SIMILARITY): string
     {
         if ($conversationId !== null && ! $this->belongsTo($user, $conversationId)) {
             $conversationId = null;
         }
 
-        if (! is_file((string) config('services.knowledge_graph.json'))) {
-            throw new KnowledgeGraphQueryException('graph.json がまだありません。bin/knowledge-graph で作ってください。');
-        }
+        if ($scope === self::SCOPE_STORY) {
+            $context = $this->story->context($user, $question, $minSimilarity);
 
-        $context = $this->graphQuery->context($user, $question, $withCode, $minSimilarity);
+            if ($context === null) {
+                throw new KnowledgeGraphQueryException('質問に関わる出来事が見つかりませんでした。知識の詳細画面で出来事を記録するか、類似度を下げてお試しください。');
+            }
+        } else {
+            if (! is_file((string) config('services.knowledge_graph.json'))) {
+                throw new KnowledgeGraphQueryException('graph.json がまだありません。bin/knowledge-graph で作ってください。');
+            }
 
-        if ($context === null) {
-            throw new KnowledgeGraphQueryException('質問に合うノードがグラフに見つかりませんでした。概念の名称やクラス名を質問に入れるか、類似度を下げてお試しください。');
+            $context = $this->graphQuery->context($user, $question, $scope === self::SCOPE_CODE, $minSimilarity);
+
+            if ($context === null) {
+                throw new KnowledgeGraphQueryException('質問に合うノードがグラフに見つかりませんでした。概念の名称やクラス名を質問に入れるか、類似度を下げてお試しください。');
+            }
         }
 
         $text = TextAi::fromConfig();
+        $withCode = $scope === self::SCOPE_CODE;
 
         /** @var AgentResponse $response */
         [$response] = $this->usage->within(AiUsageLog::FEATURE_CHAT, null, fn () => $text->models()->attempt(
-            fn (?string $model) => (new GraphAssistant($context['text'], $withCode))
+            fn (?string $model) => (new GraphAssistant($context['text'], $scope))
                 ->continueOrStart($conversationId, $user)
                 ->prompt($question, provider: $text->provider, model: $model),
             purpose: 'グラフへの質問への回答',
@@ -123,6 +144,7 @@ class KnowledgeChat
             ->all();
 
         $message?->forceFill(['meta' => [...($message->meta ?? []), self::GRAPH_META_KEY => [
+            'scope' => $scope,
             'with_code' => $withCode,
             'entries' => $context['entries'],
             'nodes' => $context['nodes'],
@@ -242,9 +264,9 @@ class KnowledgeChat
      * 会話のやりとり。回答はおすすめの概念（本人が見られる、質問したときに選んだ状態の概念だけ）を付けて返す。
      * おすすめの概念は、根拠に選んだときの類似度の高い順に並べる（類似度のない概念は、AI が返した順で後ろに）。
      *
-     * @return list<array{role: string, text: string, status: ?string, graph: ?array{with_code: bool, nodes: int, edges: int, refs: list<array{label: string, type: string, file: ?string, location: ?string, knowledge_id: ?int, reason: string, node: ?KnowledgeNode}>}, concepts: list<array{node: KnowledgeNode, reason: string, similarity: ?float}>}>
-     *                                                                                                                                                                                                                                                                                                                                                      graph はグラフへの質問の回答だけ
-     *                                                                                                                                                                                                                                                                                                                                                      status は回答の根拠にした概念の状態（質問は null）
+     * @return list<array{role: string, text: string, status: ?string, graph: ?array{scope: string, with_code: bool, nodes: int, edges: int, refs: list<array{label: string, type: string, file: ?string, location: ?string, knowledge_id: ?int, reason: string, node: ?KnowledgeNode}>}, concepts: list<array{node: KnowledgeNode, reason: string, similarity: ?float}>}>
+     *                                                                                                                                                                                                                                                                                                                                                                     graph はグラフへの質問の回答だけ
+     *                                                                                                                                                                                                                                                                                                                                                                     status は回答の根拠にした概念の状態（質問は null）
      */
     public function messages(User $user, string $conversationId): array
     {
@@ -281,6 +303,8 @@ class KnowledgeChat
                 'text' => $message['text'],
                 'status' => $message['status'],
                 'graph' => $message['graph'] === null ? null : [
+                    // 範囲を残す前の回答は、コードもたどったかどうかで判定する。
+                    'scope' => (string) ($message['graph']['scope'] ?? (($message['graph']['with_code'] ?? false) ? self::SCOPE_CODE : self::SCOPE_KNOWLEDGE)),
                     'with_code' => (bool) ($message['graph']['with_code'] ?? false),
                     'nodes' => (int) ($message['graph']['nodes'] ?? 0),
                     'edges' => (int) ($message['graph']['edges'] ?? 0),
